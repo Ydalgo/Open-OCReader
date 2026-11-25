@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -269,10 +270,11 @@ class _AdaptiveColumns(QWidget):
 
 
 class _DropZoneFrame(QFrame):
-    """Zona interactiva de arrastrar/soltar y apertura rápida de ficheros."""
+    """Zona interactiva de arrastrar/soltar y apertura rápida de ficheros o carpetas."""
 
     clicked = Signal()
     file_dropped = Signal(str)
+    files_dropped = Signal(list)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -312,12 +314,17 @@ class _DropZoneFrame(QFrame):
 
     def dropEvent(self, event):
         urls = event.mimeData().urls()
+        dropped: List[str] = []
         for url in urls:
             local_p = url.toLocalFile()
-            if local_p and Path(local_p).is_file():
-                self.file_dropped.emit(local_p)
-                event.acceptProposedAction()
-                return
+            if local_p and Path(local_p).exists():
+                dropped.append(local_p)
+        if dropped:
+            self.files_dropped.emit(dropped)
+            if Path(dropped[0]).is_file():
+                self.file_dropped.emit(dropped[0])
+            event.acceptProposedAction()
+            return
         event.ignore()
 
 
@@ -783,6 +790,21 @@ def _build_qt_stylesheet(
         QTabBar::tab:hover:!selected {{
             background-color: {p["btn_active"]};
         }}
+        QGroupBox#inputPanel {{
+            background-color: {p["input_panel_bg"]};
+            border: 2px solid {p["input_panel_border"]};
+            border-radius: 8px;
+            margin-top: 12px;
+            padding: 8px 10px 8px 10px;
+        }}
+        QGroupBox#inputPanel::title {{
+            background-color: {p["input_panel_border"]};
+            color: {p["input_panel_title_fg"]};
+            border-radius: 4px;
+            padding: 2px 8px;
+            subcontrol-origin: margin;
+            left: 12px;
+        }}
         QFrame#dropZone {{
             background-color: {p["drop_bg"]};
             border: 2px dashed {p["drop_border"]};
@@ -876,6 +898,7 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         # Estado de ficheros y caché
         self.input_file_path = ""
+        self.input_file_paths: List[str] = []
         self.last_generated_file: Optional[str] = None
         self.last_translated_file: Optional[str] = None
         self.last_pdf_tool_file: Optional[str] = None
@@ -978,15 +1001,9 @@ class OpenOCReaderQtWindow(QMainWindow):
 
     # ---------------- CONSTRUCCIÓN DE LA INTERFAZ ----------------
     def _build_ui(self):
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll_area = scroll
-        self.setCentralWidget(scroll)
-
-        root_content = QWidget()
+        root_content = QWidget(self)
         root_content.setObjectName("scrollContent")
-        scroll.setWidget(root_content)
+        self.setCentralWidget(root_content)
 
         main_lay = QVBoxLayout(root_content)
         main_lay.setContentsMargins(12, 10, 12, 10)
@@ -1097,22 +1114,24 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.btn_view_logs.clicked.connect(self._open_logs)
         self.tools_flow.addWidget(self.btn_view_logs)
 
-        # Selector de fichero común superior
+        # Selector de fichero común superior (fijo en coordenadas entre todas las secciones)
         self.input_group = QGroupBox(tr(self.ui_lang, "input_group"))
+        self.input_group.setObjectName("inputPanel")
         in_lay = QVBoxLayout(self.input_group)
         in_lay.setSpacing(6)
 
         self.drop_zone = _DropZoneFrame()
+        self.drop_zone.setFixedHeight(max(50, int(self.a11y.ui_font_size * 4.8)))
         self.drop_zone.setText(tr(self.ui_lang, "drop_prompt"))
-        self.drop_zone.clicked.connect(self._browse_input)
-        self.drop_zone.file_dropped.connect(self._set_input_file)
+        self.drop_zone.clicked.connect(self._browse_input_menu)
+        self.drop_zone.files_dropped.connect(self._set_input_paths)
         in_lay.addWidget(self.drop_zone)
 
         entry_row = QHBoxLayout()
         entry_row.setSpacing(6)
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("Ruta del documento o imagen (PDF, JPG, PNG, TIFF...)")
-        self.input_edit.setAccessibleName("Ruta del fichero de entrada")
+        self.input_edit.setPlaceholderText("Rutas de documentos/imágenes o carpeta (PDF, JPG, PNG, TIFF...)")
+        self.input_edit.setAccessibleName("Ruta de los ficheros o carpeta de entrada")
         entry_row.addWidget(self.input_edit, 1)
         self.btn_paste = QPushButton(tr(self.ui_lang, "btn_paste"))
         self.btn_paste.clicked.connect(self._paste_from_clipboard)
@@ -1120,6 +1139,9 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.btn_browse = QPushButton(tr(self.ui_lang, "btn_browse"))
         self.btn_browse.clicked.connect(self._browse_input)
         entry_row.addWidget(self.btn_browse)
+        self.btn_browse_folder = QPushButton(tr(self.ui_lang, "btn_browse_folder"))
+        self.btn_browse_folder.clicked.connect(self._browse_input_folder)
+        entry_row.addWidget(self.btn_browse_folder)
         in_lay.addLayout(entry_row)
         main_lay.addWidget(self.input_group)
 
@@ -1137,7 +1159,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         # Pestañas principales (cada pestaña con QScrollArea propio para cero recortes y altura independiente)
         self.tabs = QTabWidget()
         self.tabs.setUsesScrollButtons(True)
-        self.tabs.setMinimumHeight(400)
+        self.tabs.setMinimumHeight(220)
         self.tabs.tabBar().setExpanding(False)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         main_lay.addWidget(self.tabs, 1)
@@ -1465,7 +1487,9 @@ class OpenOCReaderQtWindow(QMainWindow):
         btn_grid.setSpacing(4)
         self.btn_chat_add = QPushButton("➕ Añadir archivos...")
         self.btn_chat_add.clicked.connect(self._chat_add_files)
-        btn_chat_top = QPushButton("📥 Archivo superior")
+        btn_chat_folder = QPushButton("📁 Añadir carpeta...")
+        btn_chat_folder.clicked.connect(self._chat_add_folder)
+        btn_chat_top = QPushButton("📥 Selección superior")
         btn_chat_top.clicked.connect(self._chat_add_current)
         btn_save_p = QPushButton("💾 Guardar proyecto")
         btn_save_p.clicked.connect(self._chat_save_project)
@@ -1476,7 +1500,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         btn_clr = QPushButton("🧹 Nueva sesión")
         btn_clr.clicked.connect(lambda: self._chat_clear(confirm=True))
 
-        self._chat_btn_grid = (btn_grid, [self.btn_chat_add, btn_chat_top, btn_save_p, btn_load_p, btn_rem, btn_clr])
+        self._chat_btn_grid = (btn_grid, [self.btn_chat_add, btn_chat_folder, btn_chat_top, btn_save_p, btn_load_p, btn_rem, btn_clr])
         self._reflow_chat_buttons()
         top_row.addLayout(btn_grid)
         dl.addLayout(top_row)
@@ -1996,6 +2020,8 @@ class OpenOCReaderQtWindow(QMainWindow):
                 ed.setFont(QFont(f_name, self.a11y.text_font_size))
 
         self.btn_zoom_pct.setText(f"{self.a11y.zoom_percent}%")
+        if hasattr(self, "drop_zone"):
+            self.drop_zone.setFixedHeight(max(50, int(self.a11y.ui_font_size * 4.8)))
         self._relayout_responsive()
         if save_prefs:
             try:
@@ -2047,6 +2073,8 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.input_group.setTitle(tr(lang, "input_group"))
         self.btn_paste.setText(tr(lang, "btn_paste"))
         self.btn_browse.setText(tr(lang, "btn_browse"))
+        if hasattr(self, "btn_browse_folder"):
+            self.btn_browse_folder.setText(tr(lang, "btn_browse_folder"))
         self.conv_fmt_grp_box.setTitle(tr(lang, "format_group"))
         for fmt_key, rb in self.conv_fmt_radios.items():
             lbl_txt, _desc = tr(lang, f"fmt_{fmt_key}")
@@ -2069,25 +2097,77 @@ class OpenOCReaderQtWindow(QMainWindow):
             self.ai_lbl_question.setText(tr(lang, "lbl_question"))
             self.btn_ai_ask.setText(tr(lang, "btn_ask"))
         self.footer_lbl.setText(tr(lang, "footer"))
-        if not self.input_file_path:
+        if not self.input_file_paths and not self.input_file_path:
             self.drop_zone.setText(tr(lang, "drop_prompt"))
             self.conv_status_lbl.setText(tr(lang, "status_ready"))
             if hasattr(self, "ai_status_lbl"):
                 self.ai_status_lbl.setText(tr(lang, "ai_status_ready"))
+        elif len(self.input_file_paths) > 1:
+            self.drop_zone.setText(
+                tr(lang, "drop_selected_multi", count=len(self.input_file_paths), name=Path(self.input_file_paths[0]).name)
+            )
         else:
-            self.drop_zone.setText(tr(lang, "drop_selected", name=Path(self.input_file_path).name))
+            first = self.input_file_paths[0] if self.input_file_paths else self.input_file_path
+            self.drop_zone.setText(tr(lang, "drop_selected", name=Path(first).name))
         self._tabs_compact = None
         self._relayout_responsive()
 
+    _SUPPORTED_INPUT_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
+
+    @classmethod
+    def _expand_input_paths(cls, raw_paths: List[str]) -> List[str]:
+        """Expande rutas de ficheros y carpetas (incluidos subdirectorios) a ficheros compatibles sin duplicados."""
+        expanded: List[str] = []
+        seen: set[str] = set()
+        for raw in raw_paths:
+            cleaned = str(raw).strip().strip('"').strip("'")
+            if not cleaned:
+                continue
+            p = Path(cleaned)
+            if not p.exists():
+                continue
+            if p.is_file():
+                rp = str(p.resolve())
+                if rp not in seen:
+                    seen.add(rp)
+                    expanded.append(rp)
+            elif p.is_dir():
+                for sub in sorted(p.rglob("*")):
+                    if sub.is_file() and sub.suffix.lower() in cls._SUPPORTED_INPUT_EXTS:
+                        rp = str(sub.resolve())
+                        if rp not in seen:
+                            seen.add(rp)
+                            expanded.append(rp)
+        return expanded
+
+    def _browse_input_menu(self):
+        menu = QMenu(self)
+        act_files = menu.addAction("📄 Seleccionar uno o varios archivos...")
+        act_folder = menu.addAction("📁 Seleccionar carpeta completa (incluye subdirectorios)...")
+        chosen_act = menu.exec(QCursor.pos())
+        if chosen_act == act_files:
+            self._browse_input()
+        elif chosen_act == act_folder:
+            self._browse_input_folder()
+
     def _browse_input(self):
-        chosen, _ = QFileDialog.getOpenFileName(
+        chosen, _ = QFileDialog.getOpenFileNames(
             self,
-            "Seleccionar documento o imagen",
+            "Seleccionar uno o varios documentos o imágenes",
             "",
             "Ficheros soportados (*.pdf *.png *.jpg *.jpeg *.tiff *.tif *.bmp *.webp);;PDF (*.pdf);;Todos (*.*)",
         )
         if chosen:
-            self._set_input_file(chosen)
+            self._set_input_paths(list(chosen))
+
+    def _browse_input_folder(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Seleccionar carpeta con documentos (incluye subdirectorios)",
+            "",
+        )
+        if chosen:
+            self._set_input_paths([chosen])
 
     def _paste_from_clipboard(self):
         focused = QApplication.focusWidget()
@@ -2103,29 +2183,43 @@ class OpenOCReaderQtWindow(QMainWindow):
                     temp_dir.mkdir(parents=True, exist_ok=True)
                     temp_p = temp_dir / f"captura_portapapeles_{int(time.time())}.png"
                     img.save(str(temp_p))
-                    self._set_input_file(str(temp_p))
+                    self._set_input_paths([str(temp_p)])
                     self.conv_status_lbl.setText("✓ Imagen capturada del portapapeles cargada correctamente.")
                     return
             if mime.hasUrls():
-                for u in mime.urls():
-                    lp = u.toLocalFile()
-                    if lp and Path(lp).is_file():
-                        self._set_input_file(lp)
-                        return
-            txt = cb.text().strip().strip('"').strip("'")
-            if txt and Path(txt).is_file():
-                self._set_input_file(txt)
-                return
-        self.conv_status_lbl.setText("No se detectó ningún fichero ni imagen compatible en el portapapeles.")
+                url_paths = [u.toLocalFile() for u in mime.urls() if u.toLocalFile() and Path(u.toLocalFile()).exists()]
+                if url_paths:
+                    self._set_input_paths(url_paths)
+                    return
+            raw_txt = cb.text().strip()
+            if raw_txt:
+                candidates = [seg.strip().strip('"').strip("'") for seg in re.split(r"[\r\n;]+", raw_txt) if seg.strip()]
+                valid = [c for c in candidates if Path(c).exists()]
+                if valid:
+                    self._set_input_paths(valid)
+                    return
+        self.conv_status_lbl.setText("No se detectó ningún fichero, carpeta ni imagen compatible en el portapapeles.")
 
     def _set_input_file(self, file_path: str):
-        p = Path(file_path)
-        if not p.exists():
-            QMessageBox.critical(self, "Error", f"El fichero no existe:\n{file_path}")
+        self._set_input_paths([file_path])
+
+    def _set_input_paths(self, raw_paths: List[str]):
+        resolved_list = self._expand_input_paths(raw_paths)
+        if not resolved_list:
+            QMessageBox.warning(
+                self,
+                "Sin ficheros compatibles",
+                "No se encontraron documentos ni imágenes compatibles (PDF, PNG, JPG, TIFF, BMP, WEBP) en la selección.",
+            )
             return
-        resolved = str(p.resolve())
-        self.input_file_path = resolved
-        self.input_edit.setText(resolved)
+
+        self.input_file_paths = resolved_list
+        self.input_file_path = resolved_list[0]
+        if len(resolved_list) == 1:
+            self.input_edit.setText(resolved_list[0])
+        else:
+            self.input_edit.setText("; ".join(resolved_list))
+
         self.cached_doc_text = None
         self.cached_doc_tree = None
         self.cached_doc_key = None
@@ -2135,18 +2229,49 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.drop_zone.setProperty("loaded", True)
         self.drop_zone.style().unpolish(self.drop_zone)
         self.drop_zone.style().polish(self.drop_zone)
-        self.drop_zone.setText(tr(self.ui_lang, "drop_selected", name=p.name))
+
+        first_name = Path(resolved_list[0]).name
+        if len(resolved_list) == 1:
+            self.drop_zone.setText(tr(self.ui_lang, "drop_selected", name=first_name))
+            status_conv = f"Fichero listo: {first_name}"
+            status_trans = f"Fichero listo para traducir: {first_name}"
+            status_ai = f"Documento cargado: {first_name}. Elige una acción de IA."
+            self._announce(f"Archivo seleccionado: {first_name}")
+        else:
+            n = len(resolved_list)
+            self.drop_zone.setText(tr(self.ui_lang, "drop_selected_multi", count=n, name=first_name))
+            status_conv = f"{n} ficheros listos para procesamiento por lotes (primero: {first_name})."
+            status_trans = f"{n} ficheros listos para traducir por lotes (primero: {first_name})."
+            status_ai = f"{n} documentos cargados (primero: {first_name}). Elige una acción de IA para procesarlos."
+            self._announce(f"{n} archivos seleccionados")
+
         self._update_default_conv_output()
         self._update_default_trans_output()
-
-        self.conv_status_lbl.setText(f"Fichero listo: {p.name}")
+        self.conv_status_lbl.setText(status_conv)
         if hasattr(self, "trans_status_lbl"):
-            self.trans_status_lbl.setText(f"Fichero listo para traducir: {p.name}")
+            self.trans_status_lbl.setText(status_trans)
         if hasattr(self, "ai_status_lbl"):
-            self.ai_status_lbl.setText(f"Documento cargado: {p.name}. Elige una acción de IA.")
-        self._announce(f"Archivo seleccionado: {p.name}")
+            self.ai_status_lbl.setText(status_ai)
+
+    def _get_input_paths(self) -> List[str]:
+        txt = self.input_edit.text().strip()
+        if not txt:
+            return [p for p in self.input_file_paths if Path(p).exists()]
+        joined = "; ".join(self.input_file_paths)
+        if self.input_file_paths and txt == joined:
+            return [p for p in self.input_file_paths if Path(p).exists()]
+        parts = [seg.strip().strip('"').strip("'") for seg in re.split(r"[\r\n;]+", txt) if seg.strip()]
+        expanded = self._expand_input_paths(parts)
+        if expanded:
+            self.input_file_paths = expanded
+            self.input_file_path = expanded[0]
+        return expanded
 
     def _get_input_path(self) -> str:
+        paths = self._get_input_paths()
+        if paths:
+            self.input_file_path = paths[0]
+            return paths[0]
         val = self.input_edit.text().strip() or self.input_file_path
         self.input_file_path = val
         return val
@@ -2180,53 +2305,85 @@ class OpenOCReaderQtWindow(QMainWindow):
             self.conv_out_edit.setText(chosen)
 
     def _start_conversion(self):
-        in_path = self._get_input_path()
-        if not in_path or not Path(in_path).exists():
-            QMessageBox.warning(self, "Aviso", "Por favor, selecciona un fichero de entrada válido.")
+        in_paths = self._get_input_paths()
+        if not in_paths:
+            QMessageBox.warning(self, "Aviso", "Por favor, selecciona uno o varios ficheros de entrada válidos.")
             return
-        out_path = self.conv_out_edit.text().strip()
-        if not out_path:
-            self._update_default_conv_output()
-            out_path = self.conv_out_edit.text().strip()
         fmt = self.conv_format_val
         force_ocr = self.conv_force_ocr_chk.isChecked()
         grayscale = self.conv_grayscale_chk.isChecked()
         comp = self._get_compression_code(self.conv_comp_combo.currentText())
 
+        single_out = self.conv_out_edit.text().strip()
+        if len(in_paths) == 1 and not single_out:
+            self._update_default_conv_output()
+            single_out = self.conv_out_edit.text().strip()
+
+        out_dir_override = Path(single_out) if (len(in_paths) > 1 and single_out and Path(single_out).is_dir()) else None
+
         self.btn_convert.setEnabled(False)
         self.btn_open_file.setEnabled(False)
         self.btn_open_folder.setEnabled(False)
         self.conv_progress.setRange(0, 0)
-        self.conv_status_lbl.setText(f"Procesando '{Path(in_path).name}'...")
+        self.conv_status_lbl.setText(
+            f"Procesando '{Path(in_paths[0]).name}'..."
+            if len(in_paths) == 1
+            else f"Procesando lote de {len(in_paths)} ficheros..."
+        )
 
         def work(cb):
             t0 = time.perf_counter()
-            res = DocumentConverter().convert(
-                in_path,
-                out_path,
-                fmt,
-                verbose=False,
-                force_ocr=force_ocr,
-                pdf_compression=comp,
-                grayscale=grayscale,
-                progress_cb=cb,
-            )
-            return res, time.perf_counter() - t0
+            conv = DocumentConverter()
+            results = []
+            for idx, p in enumerate(in_paths, start=1):
+                in_p = Path(p)
+                if len(in_paths) == 1:
+                    target_out = single_out
+                else:
+                    base_dir = out_dir_override or in_p.parent
+                    suffix = "_pdfa.pdf" if fmt == "pdfa" else f"_ocr.{fmt}"
+                    target_out = str(base_dir / f"{in_p.stem}{suffix}")
+                res = conv.convert(
+                    p,
+                    target_out,
+                    fmt,
+                    verbose=False,
+                    force_ocr=force_ocr,
+                    pdf_compression=comp,
+                    grayscale=grayscale,
+                    progress_cb=(lambda m, i=idx, tot=len(in_paths): cb(f"[{i}/{tot}] {m}")) if len(in_paths) > 1 else cb,
+                )
+                results.append(res)
+            return results, time.perf_counter() - t0
 
         def ok(payload):
-            result, elapsed = payload
+            results, elapsed = payload
             self.conv_progress.setRange(0, 100)
             self.conv_progress.setValue(100)
             self.btn_convert.setEnabled(True)
-            self.last_generated_file = result.output_path
+            last_res = results[-1]
+            self.last_generated_file = last_res.output_path
             self.btn_open_file.setEnabled(True)
             self.btn_open_folder.setEnabled(True)
-            self.conv_status_lbl.setText(
-                f"✓ Completado en {elapsed:.2f}s ({result.total_pages} pág.: "
-                f"{result.native_text_pages} texto nativo, {result.ocr_pages} OCR). Guardado en: {result.output_path}"
-            )
-            self._announce(f"Conversión completada en {Path(result.output_path).name}")
-            QMessageBox.information(self, "Completado", f"Documento guardado con éxito en:\n{result.output_path}")
+            if len(results) == 1:
+                self.conv_status_lbl.setText(
+                    f"✓ Completado en {elapsed:.2f}s ({last_res.total_pages} pág.: "
+                    f"{last_res.native_text_pages} texto nativo, {last_res.ocr_pages} OCR). Guardado en: {last_res.output_path}"
+                )
+                self._announce(f"Conversión completada en {Path(last_res.output_path).name}")
+                QMessageBox.information(self, "Completado", f"Documento guardado con éxito en:\n{last_res.output_path}")
+            else:
+                total_p = sum(r.total_pages for r in results)
+                self.conv_status_lbl.setText(
+                    f"✓ Lote de {len(results)} ficheros completado en {elapsed:.2f}s ({total_p} pág. totales). "
+                    f"Último: {last_res.output_path}"
+                )
+                self._announce(f"Conversión de {len(results)} documentos completada")
+                QMessageBox.information(
+                    self,
+                    "Lote completado",
+                    f"Se procesaron {len(results)} documentos correctamente.\nÚltimo guardado en:\n{last_res.output_path}",
+                )
 
         def err(msg: str):
             self.conv_progress.setRange(0, 100)
@@ -2296,16 +2453,16 @@ class OpenOCReaderQtWindow(QMainWindow):
         return picked["src"]
 
     def _start_document_translation(self):
-        in_path = self._get_input_path()
-        if not in_path or not Path(in_path).exists():
-            QMessageBox.warning(self, "Aviso", "Selecciona primero un fichero de entrada arriba.")
+        in_paths = self._get_input_paths()
+        if not in_paths:
+            QMessageBox.warning(self, "Aviso", "Selecciona primero uno o varios ficheros de entrada arriba.")
             return
         if not self._ensure_models_ready():
             return
-        out_path = self.trans_out_edit.text().strip()
-        if not out_path:
+        single_out = self.trans_out_edit.text().strip()
+        if len(in_paths) == 1 and not single_out:
             self._update_default_trans_output()
-            out_path = self.trans_out_edit.text().strip()
+            single_out = self.trans_out_edit.text().strip()
 
         fmt = self.trans_format_val
         target_lang = self.trans_dst_combo.currentText().strip() or get_llm_language_name(self.ui_lang)
@@ -2317,39 +2474,65 @@ class OpenOCReaderQtWindow(QMainWindow):
         hw = self.trans_hw_chk.isChecked()
         comp = self._get_compression_code(self.trans_comp_combo.currentText())
 
+        out_dir_override = Path(single_out) if (len(in_paths) > 1 and single_out and Path(single_out).is_dir()) else None
+        ext = "pdf" if fmt == "pdfa" else fmt
+        lang_tag = "".join(c for c in target_lang.lower() if c.isalnum())[:10] or "trad"
+
         self.btn_translate_doc.setEnabled(False)
         self.btn_open_trans_file.setEnabled(False)
         self.btn_open_trans_folder.setEnabled(False)
         self.trans_progress.setRange(0, 0)
-        self.trans_status_lbl.setText(f"Iniciando traducción a '{target_lang}' ({fmt.upper()})...")
+        self.trans_status_lbl.setText(
+            f"Iniciando traducción a '{target_lang}' ({fmt.upper()})..."
+            if len(in_paths) == 1
+            else f"Traduciendo lote de {len(in_paths)} ficheros a '{target_lang}' ({fmt.upper()})..."
+        )
 
         def work(cb):
-            return DocumentConverter().translate_document(
-                input_path=in_path,
-                output_path=out_path,
-                output_format=fmt,
-                target_lang=target_lang,
-                source_lang=source_lang,
-                preserve_layout=preserve,
-                pdf_compression=comp,
-                grayscale=gray,
-                force_ocr=focr,
-                handwriting=hw,
-                verbose=False,
-                progress_cb=cb,
-            )
+            conv = DocumentConverter()
+            results = []
+            for idx, p in enumerate(in_paths, start=1):
+                in_p = Path(p)
+                if len(in_paths) == 1:
+                    target_out = single_out
+                else:
+                    base_dir = out_dir_override or in_p.parent
+                    target_out = str(base_dir / f"{in_p.stem}_traducido_{lang_tag}.{ext}")
+                res = conv.translate_document(
+                    input_path=p,
+                    output_path=target_out,
+                    output_format=fmt,
+                    target_lang=target_lang,
+                    source_lang=source_lang,
+                    preserve_layout=preserve,
+                    pdf_compression=comp,
+                    grayscale=gray,
+                    force_ocr=focr,
+                    handwriting=hw,
+                    verbose=False,
+                    progress_cb=(lambda m, i=idx, tot=len(in_paths): cb(f"[{i}/{tot}] {m}")) if len(in_paths) > 1 else cb,
+                )
+                results.append(res)
+            return results
 
-        def ok(res):
+        def ok(results):
             self.trans_progress.setRange(0, 100)
             self.trans_progress.setValue(100)
             self.btn_translate_doc.setEnabled(True)
-            self.last_translated_file = res.output_path
+            last_res = results[-1]
+            self.last_translated_file = last_res.output_path
             self.btn_open_trans_file.setEnabled(True)
             self.btn_open_trans_folder.setEnabled(True)
-            self.trans_status_lbl.setText(
-                f"✓ Documento traducido ({res.total_pages} pág., {res.total_elements} bloques) "
-                f"en {res.elapsed_seconds:.2f}s → {Path(res.output_path).name}"
-            )
+            if len(results) == 1:
+                self.trans_status_lbl.setText(
+                    f"✓ Documento traducido ({last_res.total_pages} pág., {last_res.total_elements} bloques) "
+                    f"en {last_res.elapsed_seconds:.2f}s → {Path(last_res.output_path).name}"
+                )
+            else:
+                total_p = sum(r.total_pages for r in results)
+                self.trans_status_lbl.setText(
+                    f"✓ Lote de {len(results)} documentos traducidos ({total_p} pág. totales) → último: {Path(last_res.output_path).name}"
+                )
             self._announce(f"Traducción completada al {target_lang}")
 
         def err(msg: str):
@@ -2424,12 +2607,25 @@ class OpenOCReaderQtWindow(QMainWindow):
         if chosen:
             self._chat_index_paths(list(chosen))
 
+    def _chat_add_folder(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Seleccionar carpeta con documentos (incluye subdirectorios)",
+            "",
+        )
+        if chosen:
+            expanded = self._expand_input_paths([chosen])
+            if not expanded:
+                QMessageBox.warning(self, "Sin ficheros compatibles", "No se encontraron PDFs ni imágenes en la carpeta.")
+                return
+            self._chat_index_paths(expanded)
+
     def _chat_add_current(self):
-        in_p = self._get_input_path()
-        if not in_p or not Path(in_p).exists():
-            QMessageBox.warning(self, "Aviso", "Selecciona primero un fichero arriba.")
+        in_paths = self._get_input_paths()
+        if not in_paths:
+            QMessageBox.warning(self, "Aviso", "Selecciona primero uno o varios ficheros arriba.")
             return
-        self._chat_index_paths([in_p])
+        self._chat_index_paths(in_paths)
 
     def _chat_index_paths(self, paths: List[str]):
         self.btn_chat_add.setEnabled(False)
@@ -2633,9 +2829,9 @@ class OpenOCReaderQtWindow(QMainWindow):
 
     # ---------------- IA LOCAL Y LECTURA FÁCIL ----------------
     def _run_ai_action(self, action: str):
-        in_path = self._get_input_path()
-        if not in_path or not Path(in_path).exists():
-            QMessageBox.warning(self, "Aviso", "Selecciona primero un fichero de entrada arriba.")
+        in_paths = self._get_input_paths()
+        if not in_paths:
+            QMessageBox.warning(self, "Aviso", "Selecciona primero uno o varios ficheros de entrada arriba.")
             return
         question = self.ai_question_edit.text().strip()
         if action == "ask" and not question:
@@ -2649,96 +2845,126 @@ class OpenOCReaderQtWindow(QMainWindow):
         for b in self.ai_buttons:
             b.setEnabled(False)
         self.ai_progress.setRange(0, 0)
-        self.ai_status_lbl.setText("Preparando análisis con IA local...")
+        self.ai_status_lbl.setText(
+            "Preparando análisis con IA local..."
+            if len(in_paths) == 1
+            else f"Preparando análisis por lotes con IA local ({len(in_paths)} documentos)..."
+        )
 
         resp_lang = get_llm_language_name(self.ui_lang)
         tgt_trans = self.ai_trans_lang_combo.currentText().strip() or resp_lang
         use_focr = self.ai_force_ocr_chk.isChecked()
 
         def work(cb):
-            from .ai import DocumentAnonymizer, DocumentQA, DocumentTranslator, LlamaRuntimeManager
+            from .ai import DocumentQA, DocumentTranslator, LlamaRuntimeManager
             from .ai.doc_cache import DocumentIndexCache
             from .ai.doc_tree import ArbolNodosDocumento
             from .ai.multi_doc_chat import ChatReference, ChatTurnRecord
 
             rt = LlamaRuntimeManager.get_instance()
-            ck = (in_path, use_hw, use_focr)
+            dc = DocumentIndexCache.get_instance()
             mk = f"hw={int(use_hw)}_focr={int(use_focr)}"
-            if self.cached_doc_key == ck and self.cached_doc_text is not None and self.cached_doc_tree is not None:
-                doc_text, doc_tree = self.cached_doc_text, self.cached_doc_tree
-            else:
-                dc = DocumentIndexCache.get_instance()
-                hit = dc.get(in_path, mode_key=mk)
-                if hit is not None:
-                    doc_text, doc_tree = hit
-                    cb(f"✓ Recuperado desde caché AST ({len(doc_tree.nodos)} nodos, 0 ms OCR).")
+            multi = len(in_paths) > 1
+            sections: List[str] = []
+            turn_records_batch: List[ChatTurnRecord] = []
+
+            for idx, cur_path in enumerate(in_paths, start=1):
+                fname = Path(cur_path).name
+                doc_tag = f"DOC-{idx}"
+                doc_cb = (lambda m, i=idx, tot=len(in_paths), fn=fname: cb(f"[{i}/{tot}] {fn}: {m}")) if multi else cb
+
+                ck = (cur_path, use_hw, use_focr)
+                if not multi and self.cached_doc_key == ck and self.cached_doc_text is not None and self.cached_doc_tree is not None:
+                    doc_text, doc_tree = self.cached_doc_text, self.cached_doc_tree
                 else:
-                    cb("Analizando documento y extrayendo texto...")
-                    doc_text, _stats = DocumentLoader.extract_text_smart(in_path, handwriting=use_hw, force_ocr=use_focr, progress_cb=cb)
-                    doc_tree = ArbolNodosDocumento.construir_desde_texto(doc_text, titulo=Path(in_path).stem)
-                    if len(doc_text) > 9500 and rt.tier.embed_enabled:
-                        cb(f"Vectorizando {len(doc_tree.nodos)} nodos AST con {rt.tier.embed_label}...")
-                        doc_tree.indexar_embeddings(lambda batch: rt.embed_texts(batch, progress_cb=cb))
-                    dc.put(in_path, doc_text, doc_tree, mode_key=mk)
-                self.cached_doc_text, self.cached_doc_tree, self.cached_doc_key = doc_text, doc_tree, ck
+                    hit = dc.get(cur_path, mode_key=mk)
+                    if hit is not None:
+                        doc_text, doc_tree = hit
+                        doc_cb(f"✓ Recuperado desde caché AST ({len(doc_tree.nodos)} nodos, 0 ms OCR).")
+                    else:
+                        doc_cb("Analizando documento y extrayendo texto...")
+                        doc_text, _stats = DocumentLoader.extract_text_smart(cur_path, handwriting=use_hw, force_ocr=use_focr, progress_cb=doc_cb)
+                        doc_tree = ArbolNodosDocumento.construir_desde_texto(doc_text, titulo=Path(cur_path).stem)
+                        if len(doc_text) > 9500 and rt.tier.embed_enabled:
+                            doc_cb(f"Vectorizando {len(doc_tree.nodos)} nodos AST con {rt.tier.embed_label}...")
+                            doc_tree.indexar_embeddings(lambda batch: rt.embed_texts(batch, progress_cb=doc_cb))
+                        dc.put(cur_path, doc_text, doc_tree, mode_key=mk)
+                    if not multi:
+                        self.cached_doc_text, self.cached_doc_tree, self.cached_doc_key = doc_text, doc_tree, ck
 
-            fname = Path(in_path).name
-            ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            turn_rec = None
+                ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                turn_rec = None
 
-            if action == "transcribe":
-                out_t = doc_text
-                turn_rec = ChatTurnRecord(question="Transcripción completa", answer=out_t, references=[], timestamp=ts_now)
-            elif action == "summarize":
-                out_t = DocumentQA(rt).summarize(doc_text, response_lang=resp_lang, progress_cb=cb, doc_tree=doc_tree)
-                turn_rec = ChatTurnRecord(
-                    question="Resumen ejecutivo",
-                    answer=out_t,
-                    references=[ChatReference("REF-1", "DOC-1", fname, "Documento fuente", 1.0, doc_text[:180], doc_text.strip()[:8000])],
-                    timestamp=ts_now,
-                )
-            elif action == "easy_read":
-                out_t = DocumentQA(rt).summarize_easy_read(doc_text, response_lang=resp_lang, progress_cb=cb, doc_tree=doc_tree)
-                turn_rec = ChatTurnRecord(
-                    question="Adaptación a Lectura Fácil (Norma UNE 153101 EX)",
-                    answer=out_t,
-                    references=[ChatReference("REF-1", "DOC-1", fname, "Documento fuente", 1.0, doc_text[:180], doc_text.strip()[:8000])],
-                    timestamp=ts_now,
-                )
-            elif action == "translate":
-                out_t = DocumentTranslator(rt).translate(doc_text, target_lang=tgt_trans, progress_cb=cb)
-                turn_rec = ChatTurnRecord(
-                    question=f"Traducción contextual a {tgt_trans}",
-                    answer=out_t,
-                    references=[ChatReference("REF-1", "DOC-1", fname, "Texto original", 1.0, doc_text[:180], doc_text.strip()[:8000])],
-                    timestamp=ts_now,
-                )
-            elif action == "ask":
-                ans, refs = DocumentQA(rt).ask_with_references(
-                    doc_text, question, response_lang=resp_lang, progress_cb=cb, doc_tree=doc_tree, file_name=fname
-                )
-                turn_rec = ChatTurnRecord(question=question, answer=ans, references=refs, timestamp=ts_now)
-                ref_lines = []
-                if refs:
-                    ref_lines.append("\n\n📚 REFERENCIAS LITERALES EXTRAÍDAS DEL DOCUMENTO ORIGINAL:")
-                    for r in refs:
-                        ref_lines.append(f"\n• [{r.doc_id} / {r.ref_id}] {r.file_name} — {r.section_path}\n«{(r.literal_text or r.excerpt).strip()}»")
-                out_t = ans + "\n".join(ref_lines)
-            else:
-                out_t = doc_text
-            return out_t, turn_rec
+                if action == "transcribe":
+                    out_t = doc_text
+                    turn_rec = ChatTurnRecord(question=f"Transcripción completa ({fname})", answer=out_t, references=[], timestamp=ts_now)
+                elif action == "summarize":
+                    out_t = DocumentQA(rt).summarize(doc_text, response_lang=resp_lang, progress_cb=doc_cb, doc_tree=doc_tree)
+                    turn_rec = ChatTurnRecord(
+                        question=f"Resumen ejecutivo ({fname})" if multi else "Resumen ejecutivo",
+                        answer=out_t,
+                        references=[ChatReference("REF-1", doc_tag, fname, "Documento fuente", 1.0, doc_text[:180], doc_text.strip()[:8000])],
+                        timestamp=ts_now,
+                    )
+                elif action == "easy_read":
+                    out_t = DocumentQA(rt).summarize_easy_read(doc_text, response_lang=resp_lang, progress_cb=doc_cb, doc_tree=doc_tree)
+                    turn_rec = ChatTurnRecord(
+                        question=f"Lectura Fácil UNE 153101 EX ({fname})" if multi else "Adaptación a Lectura Fácil (Norma UNE 153101 EX)",
+                        answer=out_t,
+                        references=[ChatReference("REF-1", doc_tag, fname, "Documento fuente", 1.0, doc_text[:180], doc_text.strip()[:8000])],
+                        timestamp=ts_now,
+                    )
+                elif action == "translate":
+                    out_t = DocumentTranslator(rt).translate(doc_text, target_lang=tgt_trans, progress_cb=doc_cb)
+                    turn_rec = ChatTurnRecord(
+                        question=f"Traducción contextual a {tgt_trans} ({fname})" if multi else f"Traducción contextual a {tgt_trans}",
+                        answer=out_t,
+                        references=[ChatReference("REF-1", doc_tag, fname, "Texto original", 1.0, doc_text[:180], doc_text.strip()[:8000])],
+                        timestamp=ts_now,
+                    )
+                elif action == "ask":
+                    ans, refs = DocumentQA(rt).ask_with_references(
+                        doc_text, question, response_lang=resp_lang, progress_cb=doc_cb, doc_tree=doc_tree, file_name=fname
+                    )
+                    turn_rec = ChatTurnRecord(
+                        question=f"{question} [{fname}]" if multi else question,
+                        answer=ans,
+                        references=refs,
+                        timestamp=ts_now,
+                    )
+                    ref_lines = []
+                    if refs:
+                        ref_lines.append("\n\n📚 REFERENCIAS LITERALES EXTRAÍDAS DEL DOCUMENTO ORIGINAL:")
+                        for r in refs:
+                            ref_lines.append(f"\n• [{r.doc_id} / {r.ref_id}] {r.file_name} — {r.section_path}\n«{(r.literal_text or r.excerpt).strip()}»")
+                    out_t = ans + "\n".join(ref_lines)
+                else:
+                    out_t = doc_text
+
+                if turn_rec is not None:
+                    turn_records_batch.append(turn_rec)
+                if multi:
+                    sections.append(f"=== [{idx}/{len(in_paths)}] {fname} ===\n{out_t.strip()}")
+                else:
+                    sections.append(out_t)
+
+            return "\n\n".join(sections), turn_records_batch
 
         def ok(payload):
-            result_text, turn_rec = payload
+            result_text, turn_records_batch = payload
             self.ai_progress.setRange(0, 100)
             self.ai_progress.setValue(100)
             for b in self.ai_buttons:
                 b.setEnabled(True)
-            if turn_rec is not None:
-                self.last_ai_turn_record = turn_rec
-                self.ai_turn_records.append(turn_rec)
+            if turn_records_batch:
+                self.last_ai_turn_record = turn_records_batch[-1]
+                self.ai_turn_records.extend(turn_records_batch)
             self.ai_output_edit.setPlainText(result_text)
-            self.ai_status_lbl.setText("✓ Proceso de IA completado con éxito.")
+            self.ai_status_lbl.setText(
+                "✓ Proceso de IA completado con éxito."
+                if len(in_paths) == 1
+                else f"✓ Lote de {len(in_paths)} documentos procesado con IA con éxito."
+            )
             if self.a11y.voice_guidance:
                 self._speak_text(result_text)
 
@@ -2811,9 +3037,9 @@ class OpenOCReaderQtWindow(QMainWindow):
 
     # ---------------- ANONIMIZADOR & HERRAMIENTAS PDF ----------------
     def _run_anonymize_standalone(self):
-        in_path = self._get_input_path()
-        if not in_path or not Path(in_path).exists():
-            QMessageBox.warning(self, "Aviso", "Selecciona primero un fichero de entrada arriba.")
+        in_paths = self._get_input_paths()
+        if not in_paths:
+            QMessageBox.warning(self, "Aviso", "Selecciona primero uno o varios ficheros de entrada arriba.")
             return
         use_llm = bool(self.anon_step2_rb is not None and self.anon_step2_rb.isChecked() and self.ai_tier.vlm_enabled)
         if use_llm and not self._ensure_models_ready():
@@ -2821,13 +3047,24 @@ class OpenOCReaderQtWindow(QMainWindow):
         mask_style = "blocks" if self.anon_mask_blocks_rb.isChecked() else "tags"
         self.btn_run_anon.setEnabled(False)
         self.anon_progress.setRange(0, 0)
-        self.anon_status_lbl.setText("Extrayendo texto y aplicando anonimización RGPD...")
+        self.anon_status_lbl.setText(
+            "Extrayendo texto y aplicando anonimización RGPD..."
+            if len(in_paths) == 1
+            else f"Anonimizando lote de {len(in_paths)} documentos..."
+        )
 
         def work(cb):
             from .ai.anonymizer import DocumentAnonymizer
-            txt, _ = DocumentLoader.extract_text_smart(in_path, handwriting=False, force_ocr=False, progress_cb=cb)
-            masked = DocumentAnonymizer().anonymize(txt, mask_style=mask_style, use_llm=use_llm, progress_cb=cb)
-            return masked, ("Python + IA local" if use_llm else "100% Python determinista")
+            anonymizer = DocumentAnonymizer()
+            multi = len(in_paths) > 1
+            outputs: List[str] = []
+            for idx, p in enumerate(in_paths, start=1):
+                fname = Path(p).name
+                doc_cb = (lambda m, i=idx, tot=len(in_paths), fn=fname: cb(f"[{i}/{tot}] {fn}: {m}")) if multi else cb
+                txt, _ = DocumentLoader.extract_text_smart(p, handwriting=False, force_ocr=False, progress_cb=doc_cb)
+                masked = anonymizer.anonymize(txt, mask_style=mask_style, use_llm=use_llm, progress_cb=doc_cb)
+                outputs.append(f"=== [{idx}/{len(in_paths)}] {fname} ===\n{masked}" if multi else masked)
+            return "\n\n".join(outputs), ("Python + IA local" if use_llm else "100% Python determinista")
 
         def ok(res):
             masked, mlbl = res
@@ -2835,7 +3072,11 @@ class OpenOCReaderQtWindow(QMainWindow):
             self.anon_progress.setValue(100)
             self.btn_run_anon.setEnabled(True)
             self.anon_output_edit.setPlainText(masked)
-            self.anon_status_lbl.setText(f"✓ Anonimización completada ({mlbl}).")
+            self.anon_status_lbl.setText(
+                f"✓ Anonimización completada ({mlbl})."
+                if len(in_paths) == 1
+                else f"✓ Anonimización de {len(in_paths)} documentos completada ({mlbl})."
+            )
             self._announce("Anonimización completada.")
 
         def err(msg: str):
@@ -2863,11 +3104,12 @@ class OpenOCReaderQtWindow(QMainWindow):
             self.anon_status_lbl.setText(f"✓ Guardado en: {chosen}")
 
     def _run_pdf_tool(self, tool_action: str):
-        in_path = self._get_input_path()
-        if not in_path or not Path(in_path).exists():
-            QMessageBox.warning(self, "Aviso", "Selecciona primero un fichero PDF arriba.")
+        in_paths = self._get_input_paths()
+        if not in_paths:
+            QMessageBox.warning(self, "Aviso", "Selecciona primero uno o varios ficheros PDF arriba.")
             return
-        if Path(in_path).suffix.lower() != ".pdf":
+        pdf_paths = [p for p in in_paths if Path(p).suffix.lower() == ".pdf"]
+        if not pdf_paths:
             QMessageBox.warning(self, "Solo PDF", "Las herramientas de esta pestaña operan sobre PDF (.pdf).")
             return
         for b in self.pdf_tool_buttons:
@@ -2875,7 +3117,9 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.btn_pdf_open_file.setEnabled(False)
         self.btn_pdf_open_folder.setEnabled(False)
         self.pdf_tools_progress.setRange(0, 0)
-        self.pdf_tools_status_lbl.setText("Procesando PDF...")
+        self.pdf_tools_status_lbl.setText(
+            "Procesando PDF..." if len(pdf_paths) == 1 else f"Procesando lote de {len(pdf_paths)} PDFs..."
+        )
 
         pw = self.pdf_pw_edit.text()
         wm_txt = self.wm_text_edit.text()
@@ -2887,27 +3131,44 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         def work(_cb):
             from .pdf_tools import optimize_pdf, remove_signatures, remove_watermarks, unlock_pdf
-            if tool_action == "unlock":
-                return unlock_pdf(in_path, password=pw)
-            if tool_action == "signatures":
-                return remove_signatures(in_path)
-            if tool_action == "watermarks":
-                return remove_watermarks(in_path, watermark_text=wm_txt, remove_annotations=wm_ann, remove_ocg=wm_ann, clean_scan_watermark=wm_scan)
-            if tool_action == "optimize":
-                return optimize_pdf(in_path, compression=comp, grayscale=gray, pdfa=pdfa)
-            raise ValueError(f"Acción desconocida: {tool_action}")
+            results = []
+            for cur_pdf in pdf_paths:
+                if tool_action == "unlock":
+                    results.append(unlock_pdf(cur_pdf, password=pw))
+                elif tool_action == "signatures":
+                    results.append(remove_signatures(cur_pdf))
+                elif tool_action == "watermarks":
+                    results.append(
+                        remove_watermarks(
+                            cur_pdf,
+                            watermark_text=wm_txt,
+                            remove_annotations=wm_ann,
+                            remove_ocg=wm_ann,
+                            clean_scan_watermark=wm_scan,
+                        )
+                    )
+                elif tool_action == "optimize":
+                    results.append(optimize_pdf(cur_pdf, compression=comp, grayscale=gray, pdfa=pdfa))
+                else:
+                    raise ValueError(f"Acción desconocida: {tool_action}")
+            return results
 
-        def ok(res):
+        def ok(results):
             self.pdf_tools_progress.setRange(0, 100)
             self.pdf_tools_progress.setValue(100)
             for b in self.pdf_tool_buttons:
                 b.setEnabled(True)
-            self.last_pdf_tool_file = res["output_path"]
+            last_res = results[-1]
+            self.last_pdf_tool_file = last_res["output_path"]
             self.btn_pdf_open_file.setEnabled(True)
             self.btn_pdf_open_folder.setEnabled(True)
-            self.pdf_tools_status_lbl.setText(f"✓ {res['message']}")
-            self._announce(res["message"])
-            QMessageBox.information(self, "Operación completada", res["message"])
+            if len(results) == 1:
+                msg = last_res["message"]
+            else:
+                msg = f"Lote de {len(results)} PDFs procesado correctamente. Último: {Path(last_res['output_path']).name}"
+            self.pdf_tools_status_lbl.setText(f"✓ {msg}")
+            self._announce(msg)
+            QMessageBox.information(self, "Operación completada", msg)
 
         def err(msg: str):
             self.pdf_tools_progress.setRange(0, 100)
