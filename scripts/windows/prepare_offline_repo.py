@@ -17,6 +17,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -114,6 +115,25 @@ def prepare_offline_repo(repo_dir: Path, include_wheels: bool = True) -> None:
                 check=True,
             )
         print(f"  ✓ Wheels Python listos en {wheels_out}")
+
+    # 4. Python 3.12 embebido + get-pip.py para equipos Windows sin Python instalado
+    py_embed_out = repo_dir / "python_embed"
+    py_embed_out.mkdir(parents=True, exist_ok=True)
+    embed_zip = py_embed_out / "python-3.12.10-embed-amd64.zip"
+    get_pip_py = py_embed_out / "get-pip.py"
+    if not embed_zip.exists():
+        print("\n[Python Embebido] Descargando python-3.12.10-embed-amd64.zip...")
+        urllib.request.urlretrieve(
+            "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+            str(embed_zip),
+        )
+    if not get_pip_py.exists():
+        print("[Python Embebido] Descargando get-pip.py...")
+        urllib.request.urlretrieve(
+            "https://bootstrap.pypa.io/get-pip.py",
+            str(get_pip_py),
+        )
+    print(f"  ✓ Python embebido offline listo en {py_embed_out}")
 
     print("\n" + "=" * 68)
     print(f"OK! Repositorio offline universal listo en: {repo_dir}")

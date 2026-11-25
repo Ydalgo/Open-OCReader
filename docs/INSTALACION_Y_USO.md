@@ -4,16 +4,26 @@
 
 ```text
 Open OCReader/
+├── Instalar.bat              # Instalador Windows (prepara Python 3.12 embebido si falta)
+├── Iniciar.bat               # Lanzador GUI principal
+├── Iniciar_Servidor.bat      # Lanzador Servidor API REST + Web Móvil
+├── Compilar_EXE.bat          # Compilador de ejecutables (.exe)
+├── Crear_Portable.bat        # Generador de Open_OCReader-Portable-win64.zip
+├── Crear_Instalador_MSI.bat  # Generador del Kit Empresarial (.msi + offline_repo)
+├── Limpiar_y_Reinstalar.bat  # Limpieza profunda y reinstalación
 ├── src/                      # Código fuente en Python
 │   ├── ocr_tool.py           # CLI principal
+│   ├── ocr_server.py         # Servidor API REST + Web Móvil
 │   ├── Open_OCReader.pyw     # Lanzador gráfico sin consola
 │   └── open_ocreader/        # Paquete modular (OCR, formatos, GUI, IA, logs)
 ├── scripts/
-│   ├── windows/              # Scripts .bat y compilador .exe para Windows
+│   ├── windows/              # Bootstrapper PowerShell y scripts internos .py/.ps1
 │   └── linux/                # Scripts .sh de instalación, arranque y compilación
-├── models/                   # Modelos GGUF locales (Qwen3-VL-4B-Instruct)
+├── runtime/                  # Python 3.12 embebido aislado (auto-generado en Windows)
+├── models/                   # Modelos GGUF locales (Qwen3-VL-4B/2B + BGE-M3)
 ├── bin/                      # Binarios portables de llama.cpp por sistema operativo
-├── dist/                     # Ejecutables compilados independientes
+├── offline_repo/             # Repositorio offline (wheels, binarios, modelos, python_embed)
+├── dist/                     # Ejecutables, Portable .zip y Enterprise Kit .msi
 ├── samples/                  # Documentos de muestra para pruebas
 ├── logs/                     # Logs rotativos de diagnóstico
 └── docs/                     # Documentación técnica
@@ -32,23 +42,16 @@ Al ejecutar cualquier función de IA (manuscritos, traducción, resumen, anonimi
 
 ---
 
-## 3. Uso en Windows
+## 3. Uso en Windows (Sin necesidad de Python preinstalado)
 
-### Opción A: Sin Python instalado (Ejecutable compilado)
-1. Descarga el paquete compilado de Windows desde **GitHub Releases** (o compílalo con `scripts\windows\compilar.bat`).
-2. Ejecuta `dist\Open_OCReader\Open_OCReader.exe` o haz doble clic en `scripts\windows\iniciar.bat`.
+### Opción A: Portable (Todo preparado — `Open_OCReader-Portable-win64.zip`)
+1. Descarga **`Open_OCReader-Portable-win64.zip`** desde **GitHub Releases** y descomprímelo.
+2. Haz doble clic en **`Open_OCReader.exe`** o **`Iniciar.bat`** (y **`Iniciar_Servidor.bat`** para el servidor API).
 
-### Opción B: Desde el código fuente
-```powershell
-pip install -r requirements.txt
-# Abrir interfaz gráfica sin consola:
-pythonw src\Open_OCReader.pyw
-# O usar por terminal:
-python src\ocr_tool.py samples\factura_prueba.png
-```
-
-### Compilar el `.exe` en Windows:
-Haz doble clic en **`scripts\windows\compilar.bat`** (o ejecuta `python scripts\windows\build_exe.py --onefile` para un único fichero portátil).
+### Opción B: Desde el código fuente (`git clone` o `Source code.zip`)
+1. Haz doble clic en **`Instalar.bat`** (si tu PC no tiene Python, descarga automáticamente Python 3.12 embebido en `runtime\python\` e instala todas las dependencias; si existe `offline_repo\`, lo hace 100% sin Internet).
+2. Haz doble clic en **`Iniciar.bat`** para abrir la interfaz gráfica.
+3. Si deseas compilar el `.exe` o generar el paquete Portable: ejecuta **`Compilar_EXE.bat`** o **`Crear_Portable.bat`**.
 
 ---
 

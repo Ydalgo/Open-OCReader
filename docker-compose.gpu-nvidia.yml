@@ -1,0 +1,11 @@
+# Override para GPU NVIDIA (requiere nvidia-container-toolkit en el host)
+# Uso: docker compose -f docker-compose.yml -f docker-compose.gpu-nvidia.yml up -d
+services:
+  open-ocreader-server:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

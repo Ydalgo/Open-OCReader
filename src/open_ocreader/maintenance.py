@@ -223,7 +223,7 @@ def clean_and_reinstall(
         if getattr(sys, "frozen", False):
             warn = (
                 "No se puede borrar dist/ mientras la aplicación se ejecuta desde el propio .exe. "
-                "Cierra la app y ejecuta scripts\\windows\\limpiar_y_reinstalar.bat."
+                "Cierra la app y ejecuta Limpiar_y_Reinstalar.bat."
             )
             summary["warnings"].append(warn)
             notify(f"[AVISO] {warn}")

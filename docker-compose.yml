@@ -1,12 +1,13 @@
 # ==============================================================================
-# Docker Compose - Open OCReader Server (+ Proxy TLS 1.3 opcional)
-# Uso básico:
-#   docker compose up -d --build
-# Uso con Nginx TLS 1.3 (perfil tls, tras colocar certificados en ./deploy/certs):
-#   docker compose --profile tls up -d --build
+# Docker Compose - Open OCReader Server (+ Caddy HTTPS Móvil / Nginx TLS 1.3)
+# Uso rápido:
+#   docker compose up -d                    (HTTP local / LAN, puerto 8000)
+#   docker compose --profile https up -d    (HTTPS automático con Caddy, puerto 8443 -> ideal móviles)
+#   docker compose --profile tls up -d      (Nginx TLS 1.3 con certificados propios)
 # ==============================================================================
 services:
   open-ocreader-server:
+    image: ghcr.io/ydalgo/open-ocreader:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -23,7 +24,9 @@ services:
       - OPEN_OCREADER_API_KEY=${OPEN_OCREADER_API_KEY:-}
       - OPEN_OCREADER_TRUST_PROXY=${OPEN_OCREADER_TRUST_PROXY:-1}
       - OPEN_OCREADER_CORS_ORIGINS=${OPEN_OCREADER_CORS_ORIGINS:-http://localhost:8000}
-      - OPEN_OCREADER_RATE_LIMIT=${OPEN_OCREADER_RATE_LIMIT:-30}
+      - OPEN_OCREADER_RATE_LIMIT=${OPEN_OCREADER_RATE_LIMIT:-60}
+      - OPEN_OCREADER_IDLE_UNLOAD_MINUTES=${OPEN_OCREADER_IDLE_UNLOAD_MINUTES:-15}
+      - OPEN_OCREADER_ALLOWED_SUBNETS=${OPEN_OCREADER_ALLOWED_SUBNETS:-}
       - OPEN_OCREADER_DISABLE_PDF_TOOLS=${OPEN_OCREADER_DISABLE_PDF_TOOLS:-0}
       - HF_HUB_DISABLE_TELEMETRY=1
       - DO_NOT_TRACK=1
@@ -33,10 +36,26 @@ services:
       - ./cache:/app/cache
       - ./logs:/app/logs
       - ./config:/app/config
-    # Para GPU Vulkan/Intel/AMD en host Linux, descomenta:
-    # devices:
-    #   - /dev/dri:/dev/dri
     mem_limit: ${OCREADER_MEM_LIMIT:-8g}
+
+  caddy-https:
+    image: caddy:2.9-alpine
+    container_name: open-ocreader-caddy
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - open-ocreader-server
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "8443:443"
+    environment:
+      - OCREADER_DOMAIN=${OCREADER_DOMAIN:-:443}
+      - OCREADER_TLS_MODE=${OCREADER_TLS_MODE:-internal}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./config/caddy_data:/data
+      - ./config/caddy_config:/config
 
   nginx-tls13:
     image: nginx:1.27-alpine

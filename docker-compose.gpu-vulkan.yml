@@ -1,0 +1,6 @@
+# Override para aceleración GPU Vulkan (Intel / AMD / Vulkan en host Linux)
+# Uso: docker compose -f docker-compose.yml -f docker-compose.gpu-vulkan.yml up -d
+services:
+  open-ocreader-server:
+    devices:
+      - /dev/dri:/dev/dri

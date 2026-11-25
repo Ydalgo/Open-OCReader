@@ -3358,8 +3358,17 @@ class OpenOCReaderQtWindow(QMainWindow):
         super().closeEvent(event)
 
 
+def _sanitize_qt_plugin_env():
+    """Elimina variables de entorno residuales de Qt inyectadas por OpenCV (cv2) que colisionan con Qt 6."""
+    for var in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR"):
+        val = os.environ.get(var, "")
+        if "cv2" in val or "opencv" in val.lower():
+            os.environ.pop(var, None)
+
+
 def launch_gui_qt():
     """Inicia la interfaz gráfica nativa en Qt 6 (PySide6) en modo de instancia única."""
+    _sanitize_qt_plugin_env()
     app = QApplication.instance() or QApplication(sys.argv)
 
     lock_handle = acquire_single_instance_lock()

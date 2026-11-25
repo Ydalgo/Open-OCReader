@@ -25,8 +25,10 @@ wheels/
 .installed.cfg
 *.egg
 
-# Virtual environments
+# Virtual environments & embedded runtime
 venv/
+.venv/
+runtime/
 env/
 ENV/
 .env
@@ -39,6 +41,7 @@ ENV/
 
 # Output test files
 *_ocr.*
+!src/open_ocreader/ai/handwriting_ocr.py
 *resultado*
 test_sample/*_ocr.*
 test_sample/documento_2paginas.pdf

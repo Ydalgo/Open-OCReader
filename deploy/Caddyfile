@@ -1,0 +1,17 @@
+# HTTPS automático para acceso desde móviles (cámara + PWA) en red local o dominio.
+# Si defines OCREADER_DOMAIN=midominio.com usará Let's Encrypt; por defecto usa tls internal.
+{
+	auto_https disable_redirects
+}
+
+{$OCREADER_DOMAIN::443} {
+	tls {$OCREADER_TLS_MODE:internal}
+
+	encode gzip zstd
+
+	reverse_proxy open-ocreader-server:8000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

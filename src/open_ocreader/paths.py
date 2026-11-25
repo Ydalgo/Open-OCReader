@@ -90,10 +90,11 @@ def resolve_asset_dir(folder_name: str) -> Path:
     if local_candidate.exists() and any(local_candidate.iterdir()):
         return local_candidate
 
-    # Soporte para ejecutar desde dist/Open_OCReader/ en desarrollo
-    parent_candidate = base.parent.parent / folder_name
-    if not getattr(sys, "frozen", False) and parent_candidate.exists() and any(parent_candidate.iterdir()):
-        return parent_candidate
+    # Soporte para ejecutar desde dist/Open_OCReader/ o dist/Open_OCReader_Server/ en desarrollo
+    if base.parent.name == "dist":
+        parent_candidate = base.parent.parent / folder_name
+        if parent_candidate.exists() and any(parent_candidate.iterdir()):
+            return parent_candidate
 
     shared_candidate = get_shared_programdata_dir() / folder_name
     if shared_candidate.exists() and any(shared_candidate.iterdir()):

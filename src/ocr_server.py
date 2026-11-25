@@ -9,6 +9,7 @@ Uso:
 
 import argparse
 import os
+import socket
 import ssl
 import sys
 from pathlib import Path
@@ -19,7 +20,42 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from open_ocreader.logger import setup_logging
+from open_ocreader.paths import get_user_data_dir
 from open_ocreader.security import generate_token
+
+
+def _get_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
+def _load_or_persist_api_key() -> tuple[str, bool]:
+    """Carga OPEN_OCREADER_API_KEY desde config/server.env o la genera y persiste."""
+    env_file = get_user_data_dir() / "config" / "server.env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("OPEN_OCREADER_API_KEY="):
+                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val, False
+
+    generated = generate_token()
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = env_file.read_text(encoding="utf-8", errors="ignore") if env_file.exists() else ""
+    new_lines = [l for l in existing.splitlines() if not l.strip().startswith("OPEN_OCREADER_API_KEY=")]
+    new_lines.append(f"OPEN_OCREADER_API_KEY={generated}")
+    env_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    if os.name == "posix":
+        try:
+            os.chmod(env_file, 0o600)
+        except Exception:
+            pass
+    return generated, True
 
 
 def main():
@@ -43,23 +79,24 @@ def main():
     if args.api_key:
         os.environ["OPEN_OCREADER_API_KEY"] = args.api_key
     elif is_external and not os.environ.get("OPEN_OCREADER_API_KEY"):
-        generated = generate_token()
-        os.environ["OPEN_OCREADER_API_KEY"] = generated
+        persisted_key, is_new = _load_or_persist_api_key()
+        os.environ["OPEN_OCREADER_API_KEY"] = persisted_key
         print("=" * 70)
-        print("[SEGURIDAD] Escuchando en red externa sin OPEN_OCREADER_API_KEY.")
-        print(f"[SEGURIDAD] Clave API autogenerada para esta sesión: {generated}")
-        print("[SEGURIDAD] Envíala en 'X-API-Key' o 'Authorization: Bearer <clave>'.")
+        print(f"[SEGURIDAD] Clave API {'generada y guardada en config/server.env' if is_new else 'cargada de config/server.env'}:")
+        print(f"            {persisted_key}")
+        print("[SEGURIDAD] Envíala en 'X-API-Key' o usa el enlace de emparejamiento móvil /pair.")
         print("=" * 70)
 
     has_tls = bool(args.ssl_certfile and args.ssl_keyfile)
     if is_external and not has_tls:
         logger.warning("Servidor escuchando en red externa sin TLS directo. Usa --ssl-certfile/--ssl-keyfile o proxy inverso TLS 1.3.")
-        print("[AVISO ENS/CCN-CERT] Escuchando fuera de localhost sin TLS. En producción usa TLS 1.3 (deploy/nginx_tls13.conf o --ssl-certfile).")
+        print("[AVISO ENS/CCN-CERT] Escuchando fuera de localhost sin TLS. En producción usa Caddy HTTPS o deploy/nginx_tls13.conf.")
 
     scheme = "https" if has_tls else "http"
+    lan_ip = _get_lan_ip() if is_external else args.host
     logger.info(f"Iniciando servidor API REST en {scheme}://{args.host}:{args.port} (TLS={has_tls})")
-    print(f"[Open OCReader Server] Escuchando en {scheme}://{args.host}:{args.port}")
-    print(f"[Open OCReader Server] Documentación Swagger UI: {scheme}://{args.host}:{args.port}/docs")
+    print(f"[Open OCReader Server] Web Móvil / PWA: {scheme}://{lan_ip}:{args.port}/app")
+    print(f"[Open OCReader Server] Documentación Swagger UI: {scheme}://{lan_ip}:{args.port}/docs")
 
     uvicorn_kwargs = {
         "host": args.host,

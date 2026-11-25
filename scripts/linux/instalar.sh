@@ -22,7 +22,12 @@ if command -v apt-get >/dev/null 2>&1; then
         espeak-ng \
         libegl1 \
         libxkbcommon-x11-0 \
-        libdbus-1-3
+        libdbus-1-3 \
+        libxcb-cursor0 \
+        libxcb-icccm4 \
+        libxcb-image0 \
+        libxcb-keysyms1 \
+        libxcb-render-util0
 
     # Intentar instalar Python 3.12 oficial o vía PPA si el sistema trae una versión distinta (ej. Ubuntu 24.04 o superior)
     if ! command -v python3.12 >/dev/null 2>&1; then

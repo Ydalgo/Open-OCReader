@@ -32,49 +32,47 @@
 
 ---
 
-## 📁 Estructura del Proyecto
+## 📁 Estructura del Proyecto y Scripts en Raíz
 
 ```text
 Open OCReader/
-├── src/                      # Código fuente en Python
-│   ├── ocr_tool.py           # CLI principal (consola y lanzador GUI --gui-engine auto|qt|tk)
-│   ├── ocr_server.py         # Modo Servidor API REST + Web Móvil (FastAPI + Uvicorn)
-│   ├── Open_OCReader.pyw     # Lanzador gráfico sin consola (Windows)
-│   └── open_ocreader/        # Núcleo modular (gui_qt.py, gui.py, gui_common.py, accessibility.py, OCR, IA, server/web_ui.py)
+├── Instalar.bat              # Instalador solvente Windows (prepara Python 3.12 embebido + deps si faltan)
+├── Iniciar.bat               # Arranca la aplicación de escritorio (EXE, Python embebido o auto-instalación)
+├── Iniciar_Servidor.bat      # Arranca el Servidor API REST + Web Móvil (puerto 8000)
+├── Compilar_EXE.bat          # Compila Open_OCReader.exe (PyInstaller / Nuitka)
+├── Crear_Portable.bat        # Genera Open_OCReader-Portable-win64.zip (todo preparado)
+├── Crear_Instalador_MSI.bat  # Genera el kit empresarial offline (.msi + offline_repo/)
+├── Limpiar_y_Reinstalar.bat  # Limpia cachés/builds y reinstala llama.cpp y dependencias
+├── src/                      # Código fuente en Python (ocr_tool.py, ocr_server.py, open_ocreader/)
 ├── scripts/
-│   ├── windows/              # Compilador Nuitka/PyInstaller, instalar_offline.bat y lanzadores .bat
+│   ├── windows/              # Bootstrapper PowerShell, build_exe.py, build_portable.py, build_msi.py
 │   └── linux/                # Scripts .sh de instalación, compilación y servicio systemd
+├── runtime/                  # (Auto-generado) Python 3.12 embebido aislado para Windows sin Python previo
+├── bin/                      # Binarios portables de llama.cpp (GPU Vulkan / Metal / CPU)
+├── models/                   # Modelos GGUF locales (Qwen3-VL-4B/2B + mmproj + BGE-M3)
+├── offline_repo/             # Repositorio offline (wheels, binarios, modelos y Python embebido)
+├── dist/                     # Paquetes generados (Portable .zip, EXE y Enterprise Kit .msi)
 ├── deploy/                   # Configuración Nginx TLS 1.3 (host y Docker)
 ├── Dockerfile                # Imagen Docker endurecida (usuario no-root) para el servidor REST + Web
 ├── docker-compose.yml        # Orquestación Docker (`open-ocreader-server` + perfil opcional `tls`)
+├── requirements.txt          # Dependencias completas de escritorio + servidor
 ├── requirements-server.txt   # Dependencias headless ligeras para servidor Linux/Docker
-├── .dockerignore             # Exclusiones limpias de compilación de imagen Docker
-├── ico/                      # Icono oficial (.ico y .png) para ventana y ejecutable
-├── models/                   # Modelos GGUF locales (Qwen3-VL-4B-Instruct + mmproj)
-├── bin/                      # Binarios portables de llama.cpp (GPU Vulkan / Metal / CPU)
-├── dist/                     # Ejecutables independientes compilados (.exe / binario Linux)
+├── ico/                      # Icono oficial (.ico y .png)
 ├── samples/                  # Documentos de muestra para pruebas
 ├── docs/                     # Guías de instalación, cumplimiento normativo y licencia
 └── SECURITY.md               # Política y controles de ciberseguridad
 ```
 
-## 🐳 Servidor Docker, Web Móvil y Kit Offline (otros PCs)
+## 📦 ¿Qué versión descargar en GitHub? (4 Modos Claros)
 
-Si quieres desplegar **Open OCReader** en tu red local, intranet o servidor Linux con acceso directo desde el navegador del móvil o PC (100 % offline, con accesibilidad, cámara, traducción, conversión y Q&A documental):
+| Opción | Qué descargar / ejecutar | Para quién es | Requisitos previos |
+| :--- | :--- | :--- | :--- |
+| **A. Portable (Todo preparado)** | `Open_OCReader-Portable-win64.zip` *(GitHub Releases)* | Usuarios de Windows 10/11 que quieren **descargar, descomprimir y usar** sin instalar nada | **Ninguno** (sin Python ni admin) |
+| **B. Desde cero (Código fuente)** | `git clone` o `Source code (.zip)` + doble clic en **`Instalar.bat`** | Quienes quieren el código fuente o compilar sus propios paquetes | **Ninguno** (`Instalar.bat` descarga Python 3.12 embebido si no hay Python) |
+| **C. Instalador `.msi` Offline** | `Open_OCReader_Enterprise_Kit.zip` *(Releases)* o **`Crear_Instalador_MSI.bat`** | Empresas, AAPP, GPO / Intune / SCCM y PCs **sin Internet** (*air-gapped*) | **Ninguno** en el PC destino |
+| **D. Servidor API + Web Móvil** | **`Iniciar_Servidor.bat`** (Win), `instalar_servicio.sh` (Linux) o **`docker compose up -d`** | Uso en red local / intranet desde cualquier navegador de móvil o PC | Docker o arranque directo con script |
 
-```bash
-# Modo HTTP local / LAN (puerto 8000, Web UI integrada en / y /app)
-docker compose up -d --build
-
-# Modo producción con Nginx + TLS 1.3 (puerto 8443)
-docker compose --profile tls up -d --build
-```
-
-Para llevar la aplicación completa (con **Qt 6 / PySide6**) a otros PCs **sin conexión a Internet**:
-
-1. Ejecuta `python scripts\windows\prepare_offline_repo.py` para empaquetar modelos, binarios de `llama.cpp` y todos los paquetes `.whl` en `offline_repo/wheels/` (incluido `PySide6`).
-2. Copia la carpeta del proyecto al otro PC y ejecuta `scripts\windows\instalar_offline.bat` para instalar todas las dependencias en local sin red.
-3. Si alguna vez necesitas forzar uno de los dos motores gráficos: `python src/ocr_tool.py --gui --gui-engine qt` (principal por defecto) o `--gui-engine tk` (respaldo Tkinter).
+> 💡 **Cero dependencia de Python global**: En Windows, todos los scripts de la raíz (`Instalar.bat`, `Iniciar.bat`, `Iniciar_Servidor.bat`, `Compilar_EXE.bat`, `Crear_Portable.bat`, `Crear_Instalador_MSI.bat`) detectan automáticamente si tienes Python 3.10–3.12 y, si **no está instalado**, descargan y configuran **Python 3.12 embebido** en `runtime\python\` (o desde `offline_repo\python_embed\` si estás sin red).
 
 ---
 
@@ -133,18 +131,32 @@ Como los dos pilares de **Open OCReader** funcionan de manera independiente, los
 
 ## 📥 Instalación y Uso según tu Sistema Operativo
 
-### 🪟 Windows
+### 🪟 Windows (Sin necesidad de tener Python instalado)
 
-* **Ejecutable independiente (sin Python instalado)**:
-  - Compílalo con **Nuitka** (C nativo, ofuscado y con icono oficial) haciendo doble clic en **`scripts\windows\compilar.bat`** (o con `--target server` para compilar `Open_OCReader_Server.exe`).
-  - Arranca la app visual con **`scripts\windows\iniciar.bat`** o el servidor API con **`scripts\windows\iniciar_servidor.bat`**.
-* **Desde el código fuente**:
-  ```powershell
-  git clone https://github.com/Ydalgo/Open-OCReader.git
-  cd Open-OCReader
-  pip install -r requirements.txt
-  pythonw src\Open_OCReader.pyw
+* **Opción A — Portable (Todo preparado)**:
+  1. Descarga **`Open_OCReader-Portable-win64.zip`** desde **[GitHub Releases](https://github.com/Ydalgo/Open-OCReader/releases)** y descomprímelo.
+  2. Haz doble clic en **`Open_OCReader.exe`** o **`Iniciar.bat`** (o **`Iniciar_Servidor.bat`** para el modo servidor).
+* **Opción B — Desde el código fuente (`git clone` o `Source code.zip`)**:
+  1. Haz doble clic en **`Instalar.bat`** (descarga Python 3.12 embebido en `runtime\python\` si falta e instala las dependencias).
+  2. Haz doble clic en **`Iniciar.bat`** para abrir la aplicación.
+  3. Opcional: ejecuta **`Compilar_EXE.bat`**, **`Crear_Portable.bat`** o **`Crear_Instalador_MSI.bat`** desde la raíz.
+* **Opción C — Despliegue Empresarial Offline (`.msi`)**:
+  - Ejecuta **`Crear_Instalador_MSI.bat`** para generar `dist\Open_OCReader_Enterprise_Kit\` con el `.msi` y `offline_repo\` (binarios, modelos, wheels y Python embebido).
+* **Opción D — Servidor API REST + Web PWA Móvil (Docker / Red Local)**:
+  - **Control en 1 comando**: usa **`Servidor_Control.bat`** (Windows) o **`./ocreader-ctl.sh {start|stop|restart|status|logs|update|key} [--https]`** (Linux).
+  - **PWA Móvil con Cámara y Trabajos Asíncronos**: abre `/app` en Android/iOS (añadible a pantalla de inicio), comprime fotos automáticamente en el móvil, empareja por enlace `/pair` con cookie `HttpOnly` y conserva los trabajos en curso aunque se bloquee la pantalla.
+  ```bash
+  # Modo HTTP local / LAN (puerto 8000)
+  docker compose up -d
+
+  # Modo HTTPS automático con Caddy (puerto 8443 — recomendado para cámara móvil y PWA)
+  docker compose --profile https up -d
+
+  # Con GPU Vulkan (Intel/AMD) o NVIDIA en Linux:
+  docker compose -f docker-compose.yml -f docker-compose.gpu-vulkan.yml up -d
+  docker compose -f docker-compose.yml -f docker-compose.gpu-nvidia.yml up -d
   ```
+  > 📱 **Acceso remoto seguro sin abrir puertos**: instala [Tailscale](https://tailscale.com/) en el servidor y en tu móvil para acceder por VPN cifrada desde 4G/5G con HTTPS automático.
 
 ### 🐧 Linux
 
