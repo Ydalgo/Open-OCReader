@@ -128,6 +128,31 @@ class DocumentConverter:
         else:
             final_output_path = output_path
 
+        from .office_loader import classify_file_category, convert_office_document, extract_office_content
+
+        in_cat = classify_file_category(in_p.suffix)
+        if in_cat in ("spreadsheet", "office_doc", "text"):
+            office_doc = extract_office_content(str(in_p), progress_cb=notify)
+            notify(f"Convirtiendo documento ({in_cat}) a '{fmt.upper()}' -> {Path(final_output_path).name}")
+            total_pages, total_elements = convert_office_document(
+                office_doc,
+                final_output_path,
+                fmt,
+                pdfa=(fmt == "pdfa"),
+            )
+            elapsed = time.perf_counter() - start_time
+            notify(f"✓ Completado en {elapsed:.2f}s ({total_pages} hoja(s)/sección(es), {total_elements} elementos).")
+            return ConversionResult(
+                input_path=str(in_p),
+                output_path=final_output_path,
+                output_format=fmt,
+                total_pages=total_pages,
+                total_elements=total_elements,
+                elapsed_seconds=elapsed,
+                native_text_pages=total_pages,
+                ocr_pages=0,
+            )
+
         # Ruta ultrarrápida para PDF nativo -> DOCX (usa pdf2docx directamente sin rasterizar).
         # Los PDF "sandwich"/escaneados (imagen a página completa + texto invisible) NO usan esta ruta:
         # pdf2docx descartaría la imagen y devolvería solo texto suelto; se reconstruyen con fondo + cuadros de texto.
@@ -289,6 +314,58 @@ class DocumentConverter:
             final_output_path = str(out_p)
         else:
             final_output_path = output_path
+
+        from .office_loader import OfficeDocument, classify_file_category, convert_office_document, extract_office_content
+
+        if classify_file_category(in_p.suffix) in ("spreadsheet", "office_doc", "text"):
+            office_doc = extract_office_content(str(in_p), progress_cb=notify)
+            runtime = LlamaRuntimeManager.get_instance()
+            translator = DocumentTranslator(runtime)
+
+            trans_sections = []
+            for sec_title, paras in office_doc.sections:
+                t_title = translator.translate(sec_title, target_lang=target_lang, source_lang=source_lang, progress_cb=notify) if sec_title else sec_title
+                t_paras = [
+                    translator.translate(p, target_lang=target_lang, source_lang=source_lang, progress_cb=notify)
+                    if p.strip() else p
+                    for p in paras
+                ]
+                trans_sections.append((t_title, t_paras))
+
+            trans_sheets = []
+            for sname, rows in office_doc.sheets:
+                t_rows = []
+                for row in rows:
+                    t_rows.append([
+                        translator.translate(c, target_lang=target_lang, source_lang=source_lang, progress_cb=notify)
+                        if (c and not c.replace(".", "").replace(",", "").replace("-", "").isdigit()) else c
+                        for c in row
+                    ])
+                trans_sheets.append((sname, t_rows))
+
+            trans_text = translator.translate(office_doc.text, target_lang=target_lang, source_lang=source_lang, progress_cb=notify) if office_doc.text else ""
+            trans_doc = OfficeDocument(
+                file_path=office_doc.file_path,
+                category=office_doc.category,
+                title=office_doc.title,
+                text=trans_text,
+                sheets=trans_sheets,
+                sections=trans_sections,
+                page_count=office_doc.page_count,
+            )
+            total_pages, total_elements = convert_office_document(trans_doc, final_output_path, fmt, pdfa=(fmt == "pdfa"))
+            elapsed = time.perf_counter() - start_time
+            notify(f"✓ Traducción ofimática a '{target_lang}' ({fmt.upper()}) completada en {elapsed:.2f}s.")
+            return ConversionResult(
+                input_path=str(in_p),
+                output_path=final_output_path,
+                output_format=fmt,
+                total_pages=total_pages,
+                total_elements=total_elements,
+                elapsed_seconds=elapsed,
+                native_text_pages=total_pages,
+                ocr_pages=0,
+            )
 
         notify(f"Cargando documento para traducir a '{target_lang}': {in_p.name}")
         pages = DocumentLoader.load_pages(str(in_p))

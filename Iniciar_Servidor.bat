@@ -26,7 +26,7 @@ if exist "%~dp0dist\Open_OCReader_Server\Open_OCReader_Server.exe" (
     exit /b 0
 )
 
-call "%~dp0scripts\windows\ensure_python.bat"
+call "%~dp0herramientas\windows\ensure_python.bat"
 if errorlevel 1 (
     pause
     exit /b 1
@@ -36,7 +36,7 @@ set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
 "%PYTHON_EXE%" -c "import fastapi, uvicorn, open_ocreader" >nul 2>&1
 if errorlevel 1 (
     echo [Open OCReader] Instalando dependencias del servidor...
-    call "%~dp0scripts\windows\ensure_python.bat" --install-deps
+    call "%~dp0herramientas\windows\ensure_python.bat" --install-deps
     if errorlevel 1 (
         pause
         exit /b 1

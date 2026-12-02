@@ -1,6 +1,18 @@
 # Registro de Cambios (Changelog) — Open OCReader
 
-Todos los cambios notables de este proyecto se documentan en este fichero.
+Todos los cambios notables de este proyecto se documentan en este fichero y en [`docs/HISTORIAL/CHANGELOG.md`](docs/HISTORIAL/CHANGELOG.md).
+
+---
+
+## [0.3.2] - 2026-12-02
+
+### Añadido y Mejorado
+* **Arranque Diferido (~0,94 s):** PEP 562 en `open_ocreader/__init__.py` y `open_ocreader/ai/__init__.py`, imports diferidos en `runtime_manager.py`, `ocr_tool.py` y `gui_qt.py`, `lru_cache` en `hardware.py`, `find_spec` en `Iniciar.bat`, vía rápida en `ensure_python.bat` y `upx=False` en `Open_OCReader.spec`.
+* **Soporte Universal Ofimático y Hojas de Cálculo (`office_loader.py`):** Lectura, extracción RAG y conversión directa para `.xlsx`, `.xlsm`, `.xls`, `.ods`, `.csv`, `.tsv`, `.docx`, `.odt`, `.pptx`, `.odp`, `.rtf`, `.epub`, `.doc`, `.ppt`, `.txt`, `.md`, `.html`, `.xml`, `.json`.
+* **Pestaña Unificada «Conversión y Herramientas» (`gui_qt.py`):** Unifica Conversión, Herramientas PDF e IA/Visión mediante desplegable contextual según el tipo de fichero.
+* **Rediseño de «Chat Docs» y Filtrado Estricto (`multi_doc_chat.py`, `gui_qt.py`):** Arrastre integrado en lista de documentos, checkboxes de alcance (`selected_paths`), detección explícita de `[DOC-N]`, burbujas Markdown/tablas HTML y compositor multilínea.
+* **Detector de Generación por IA Híbrido — Opción D (`ai/ai_detector.py`):** Estilometría + Perplejidad `llama-server` (`evaluate_prompt_logprobs`) + clasificador ONNX opcional + comprobación básica de imágenes (C2PA/EXIF/ELA/Qwen3-VL) e informes HTML/PDF/DOCX/JSON.
+* **Documentación Técnica Retroactiva (`docs/`):** Gobernanza adaptada en `AGENTS.md`, `ARQUITECTURA.md`, `DECISIONES/` (ADR-001..007), `MODULOS/`, `ALGORITMOS/`, `PRUEBAS/`, `IDEAS/` e `HISTORIAL/`.
 
 ---
 

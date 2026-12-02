@@ -57,8 +57,8 @@ class DocumentIndexCache:
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         if db_path is None:
-            cache_dir = get_logs_dir().parent / "cache"
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            from ..paths import get_cache_dir
+            cache_dir = get_cache_dir()
             self.db_path = cache_dir / "doc_ast_cache.db"
         else:
             self.db_path = Path(db_path)

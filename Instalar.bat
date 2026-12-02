@@ -8,7 +8,7 @@ echo   Open OCReader - Instalacion Completa (Sin Python Requerido)
 echo ====================================================================
 echo.
 echo [1/2] Comprobando / preparando Python 3.12 embebido y dependencias...
-call "%~dp0scripts\windows\ensure_python.bat" --force-embed --install-deps
+call "%~dp0herramientas\windows\ensure_python.bat" --force-embed --install-deps
 if errorlevel 1 (
     echo.
     echo [ERROR] No se pudo completar la instalacion.

@@ -4,6 +4,10 @@ __pycache__/
 *.py[cod]
 build/
 dist/
+compilaciones/
+runtime/
+binarios/
+datos/
 offline_repo/
 models/
 bin/

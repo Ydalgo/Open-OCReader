@@ -15,17 +15,17 @@ if exist "%~dp0dist\Open_OCReader\Open_OCReader.exe" (
 )
 
 REM 3. Modo codigo fuente / Python embebido (si falta entorno o deps, instala automaticamente)
-call "%~dp0scripts\windows\ensure_python.bat"
+call "%~dp0herramientas\windows\ensure_python.bat"
 if errorlevel 1 (
     pause
     exit /b 1
 )
 
 set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
-"%PYTHON_EXE%" -c "import open_ocreader, PySide6" >nul 2>&1
+"%PYTHON_EXE%" -c "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('PySide6') and importlib.util.find_spec('open_ocreader')) else 1)" >nul 2>&1
 if errorlevel 1 (
     echo [Open OCReader] Primera ejecucion: instalando dependencias necesarias...
-    call "%~dp0scripts\windows\ensure_python.bat" --install-deps
+    call "%~dp0herramientas\windows\ensure_python.bat" --install-deps
     if errorlevel 1 (
         pause
         exit /b 1

@@ -11,12 +11,30 @@
   <img src="https://img.shields.io/badge/Privacidad-100%25%20Offline-success" alt="100% Offline"/>
   <a href="docs/CUMPLIMIENTO_IA_Y_LICENCIA.md"><img src="https://img.shields.io/badge/Normativa-EU%20AI%20Act%20%7C%20RGPD%20%7C%20ENS-brightgreen" alt="Cumplimiento Normativo"/></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/Seguridad-Endurecida-informational" alt="Seguridad"/></a>
+  <a href="https://paypal.me/ydalgo"><img src="https://img.shields.io/badge/Apoyar-PayPal-00457C?logo=paypal&logoColor=white" alt="Apoyar vía PayPal"/></a>
 </p>
 
 **Open OCReader** es una suite de código abierto, ligera, **100% local (offline)** y endurecida para la digitalización fiel de documentos, el reconocimiento de **letra manuscrita** y el análisis documental mediante Inteligencia Artificial.
 
 > 🛡️ **Arquitectura e Ingeniería que comparto con mi otro proyecto, [GuarIdA](https://github.com/Ydalgo/GuarIdA)**:
 > El motor de contexto sin límite de páginas (**Árbol de Nodos Documental AST**, **Compresión BPE**, **Búsqueda Híbrida RRF BM25 + BGE-M3**, **Persistencia Segregada SQLite WAL comprimida por SHA-256**, **Reutilización de KV Cache** y **Observación Dinámica de Hardware**) viene directamente de las investigaciones, ADRs y código de **[GuarIdA](https://github.com/Ydalgo/GuarIdA)** (*Guardián de Identidad y Asistencia con IA Local Soberana*, que aún estoy desarrollando). ¡Te invito a pasarte por allí, dejarle una ⭐ si te gusta y seguir cómo va creciendo!
+
+---
+
+## 📑 Índice
+
+- [🖼️ Capturas de Pantalla](#-capturas-de-pantalla)
+- [📁 Estructura del Proyecto y Scripts en Raíz](#-estructura-del-proyecto-y-scripts-en-raíz)
+- [📦 ¿Qué versión descargar en GitHub? (4 Modos Claros)](#-qué-versión-descargar-en-github-4-modos-claros)
+- [🌟 Arquitectura en Tres Pilares](#-arquitectura-en-tres-pilares)
+- [⚖️ Cumplimiento Normativo de IA y Privacidad](#-cumplimiento-normativo-de-ia-y-privacidad-empresas-y-administración-pública)
+- [🖥️ Requisitos de Hardware](#-requisitos-de-hardware-independientes-por-modo)
+- [📥 Instalación y Uso según tu Sistema Operativo](#-instalación-y-uso-según-tu-sistema-operativo)
+- [🌐 Modo Servidor API REST](#-modo-servidor-api-rest-para-clientes-web)
+- [💻 Uso desde Terminal (CLI)](#-uso-desde-terminal-cli)
+- [🛠️ Tecnologías Utilizadas, Créditos y Agradecimiento Personal](#-tecnologías-utilizadas-créditos-y-agradecimiento-personal)
+- [❤️ Apoya el proyecto](#-apoya-el-proyecto)
+- [📄 Licencia Libre (Copyleft) y Autoría](#-licencia-libre-copyleft-y-autoría)
 
 ---
 
@@ -258,6 +276,16 @@ Un pilar fundamental de la arquitectura y la ingeniería de contexto de **Open O
 * **[FastAPI](https://fastapi.tiangolo.com/)**, **[Uvicorn](https://www.uvicorn.org/)** y **[Nginx](https://nginx.org/)**: Base del modo servidor REST endurecido, documentación interactiva Swagger UI y despliegue con cifrado **TLS 1.3** (ahora también listo en **Docker**).
 * **[Nuitka](https://nuitka.net/)** y **[PyInstaller](https://pyinstaller.org/)**: Herramientas de compilación con las que empaqueto Open OCReader en ejecutables independientes para ordenadores sin Python instalado.
 * **[GitHub Dependabot](https://github.com/dependabot)**: Te agradezco un montón el trabajo constante vigilando las dependencias (`requirements.txt` y `requirements.lock.txt`), avisándome de vulnerabilidades (CVEs) y preparando las actualizaciones automáticas para mantener Open OCReader siempre seguro y al día.
+
+---
+
+## ❤️ Apoya el proyecto
+
+**Open OCReader** es y seguirá siendo **100% gratuito, libre (GNU GPL v3.0) y sin telemetría**. Si te ahorra tiempo en tu día a día, en tu empresa o en la Administración Pública y quieres contribuir de forma voluntaria a mantener el desarrollo del proyecto, puedes hacerlo a través de PayPal:
+
+[![Apoyar vía PayPal](https://img.shields.io/badge/Apoyar%20el%20proyecto-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/ydalgo)
+
+También ayudas muchísimo dejando una ⭐ en el repositorio, compartiendo el proyecto o abriendo un [Issue](https://github.com/Ydalgo/Open-OCReader/issues) con mejoras o sugerencias. ¡Muchas gracias!
 
 ---
 

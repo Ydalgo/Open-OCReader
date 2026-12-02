@@ -131,9 +131,20 @@ class DocumentLoader:
             raise FileNotFoundError(f"No se ha encontrado el fichero: {file_path}")
         validate_input_file(path)
 
-        from .formats.docx_builder import _group_boxes_into_lines
+        from .office_loader import classify_file_category, extract_office_content
 
         ext = path.suffix.lower()
+        cat = classify_file_category(ext)
+        if cat in ("spreadsheet", "office_doc", "text"):
+            office_doc = extract_office_content(str(path), progress_cb=progress_cb)
+            return office_doc.text, {
+                "total_pages": office_doc.page_count,
+                "native_pages": office_doc.page_count,
+                "ocr_pages": 0,
+            }
+
+        from .formats.docx_builder import _group_boxes_into_lines
+
         if ext == ".pdf" and not handwriting and not force_ocr:
             info = cls.inspect_pdf_text(str(path))
             if info is not None:

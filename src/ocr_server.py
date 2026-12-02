@@ -34,8 +34,9 @@ def _get_lan_ip() -> str:
 
 
 def _load_or_persist_api_key() -> tuple[str, bool]:
-    """Carga OPEN_OCREADER_API_KEY desde config/server.env o la genera y persiste."""
-    env_file = get_user_data_dir() / "config" / "server.env"
+    """Carga OPEN_OCREADER_API_KEY desde datos/config/server.env o la genera y persiste."""
+    from open_ocreader.paths import get_config_dir
+    env_file = get_config_dir() / "server.env"
     if env_file.exists():
         for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
@@ -82,7 +83,7 @@ def main():
         persisted_key, is_new = _load_or_persist_api_key()
         os.environ["OPEN_OCREADER_API_KEY"] = persisted_key
         print("=" * 70)
-        print(f"[SEGURIDAD] Clave API {'generada y guardada en config/server.env' if is_new else 'cargada de config/server.env'}:")
+        print(f"[SEGURIDAD] Clave API {'generada y guardada en datos/config/server.env' if is_new else 'cargada de datos/config/server.env'}:")
         print(f"            {persisted_key}")
         print("[SEGURIDAD] Envíala en 'X-API-Key' o usa el enlace de emparejamiento móvil /pair.")
         print("=" * 70)
@@ -90,7 +91,7 @@ def main():
     has_tls = bool(args.ssl_certfile and args.ssl_keyfile)
     if is_external and not has_tls:
         logger.warning("Servidor escuchando en red externa sin TLS directo. Usa --ssl-certfile/--ssl-keyfile o proxy inverso TLS 1.3.")
-        print("[AVISO ENS/CCN-CERT] Escuchando fuera de localhost sin TLS. En producción usa Caddy HTTPS o deploy/nginx_tls13.conf.")
+        print("[AVISO ENS/CCN-CERT] Escuchando fuera de localhost sin TLS. En producción usa Caddy HTTPS o herramientas/deploy/nginx_tls13.conf.")
 
     scheme = "https" if has_tls else "http"
     lan_ip = _get_lan_ip() if is_external else args.host

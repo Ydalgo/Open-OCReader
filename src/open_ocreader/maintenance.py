@@ -247,15 +247,15 @@ def clean_and_reinstall(
                 except Exception as e:
                     summary["warnings"].append(f"No se pudo borrar {spec_f.name}: {e}")
 
-    # 3. Reinstalar/Actualizar binarios de llama.cpp (bin/)
+    # 3. Reinstalar/Actualizar binarios de llama.cpp (binarios/)
     if reinstall_llama:
         notify("Limpiando binarios antiguos de llama.cpp y descargando la última versión oficial...")
         if rt.bin_root.exists():
             ok, errs = _robust_rmtree(rt.bin_root, retries=3)
             if ok:
-                summary["removed"].append("bin/")
+                summary["removed"].append("binarios/")
             else:
-                summary["warnings"].append(f"Algunos archivos en bin/ estaban bloqueados: {', '.join(errs[:3])}")
+                summary["warnings"].append(f"Algunos archivos en binarios/ estaban bloqueados: {', '.join(errs[:3])}")
         rt.ensure_llama_binary(progress_cb=notify)
         summary["updated"].append(f"llama.cpp ({rt.platform_key})")
 
@@ -264,7 +264,7 @@ def clean_and_reinstall(
         notify("Re-descargando y verificando modelos GGUF (Qwen3-VL-4B-Instruct)...")
         if rt.models_dir.exists():
             _robust_rmtree(rt.models_dir, retries=3)
-            summary["removed"].append("models/")
+            summary["removed"].append("datos/modelos/")
         rt.ensure_models(progress_cb=notify)
         summary["updated"].append("Qwen3-VL-4B-Instruct (SHA-256 verificado)")
 

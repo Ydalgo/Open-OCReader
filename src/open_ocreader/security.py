@@ -26,7 +26,23 @@ MAX_INPUT_FILE_BYTES = 100 * 1024**2          # 100 MB por documento de entrada
 MAX_PDF_PAGES = 300
 MAX_IMAGE_PIXELS = 80_000_000                 # ~80 MP por página (antibombas de descompresión)
 
-ALLOWED_INPUT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+PDF_EXTENSIONS = {".pdf"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+SPREADSHEET_EXTENSIONS = {".xlsx", ".xlsm", ".xls", ".ods", ".csv", ".tsv"}
+OFFICE_DOC_EXTENSIONS = {".docx", ".odt", ".pptx", ".odp", ".rtf", ".epub", ".doc", ".ppt"}
+TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".html", ".htm", ".xml", ".json"}
+ALLOWED_INPUT_EXTENSIONS = (
+    PDF_EXTENSIONS
+    | IMAGE_EXTENSIONS
+    | SPREADSHEET_EXTENSIONS
+    | OFFICE_DOC_EXTENSIONS
+    | TEXT_EXTENSIONS
+)
+
+_ZIP_OFFICE_EXTS = {".xlsx", ".xlsm", ".ods", ".docx", ".odt", ".pptx", ".odp", ".epub"}
+_OLE2_OFFICE_EXTS = {".xls", ".doc", ".ppt"}
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 # Firmas mágicas de los formatos admitidos
 _MAGIC_SIGNATURES = (
@@ -37,6 +53,8 @@ _MAGIC_SIGNATURES = (
     b"MM\x00*",
     b"BM",
     b"RIFF",
+    *_ZIP_MAGICS,
+    _OLE2_MAGIC,
 )
 
 
@@ -44,7 +62,7 @@ def _check_magic_for_extension(ext: str, head: bytes) -> bool:
     """Verifica de forma estricta la firma mágica según la extensión declarada."""
     if ext == ".pdf":
         return head.startswith(b"%PDF-")
-    if ext == ".png":
+    if ext in (".png",):
         return head.startswith(b"\x89PNG\r\n\x1a\n")
     if ext in (".jpg", ".jpeg"):
         return head.startswith(b"\xff\xd8\xff")
@@ -54,6 +72,22 @@ def _check_magic_for_extension(ext: str, head: bytes) -> bool:
         return head.startswith(b"BM")
     if ext == ".webp":
         return head.startswith(b"RIFF") and len(head) >= 12 and head[8:12] == b"WEBP"
+    if ext in _ZIP_OFFICE_EXTS:
+        return head.startswith(_ZIP_MAGICS)
+    if ext in _OLE2_OFFICE_EXTS:
+        if head.startswith(_OLE2_MAGIC):
+            return True
+        if ext == ".xls":
+            # Muchos ERP/bancos exportan .xls como HTML o XML Spreadsheet
+            stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+            return stripped.startswith(b"<")
+        return False
+    if ext == ".rtf":
+        return head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"{\\rtf")
+    if ext in TEXT_EXTENSIONS or ext in (".csv", ".tsv"):
+        if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return True
+        return b"\x00" not in head
     return False
 
 
@@ -186,7 +220,7 @@ def validate_input_file(path: Path, max_bytes: int = MAX_INPUT_FILE_BYTES) -> No
     if size > max_bytes:
         raise SecurityError(f"El fichero supera el tamaño máximo permitido ({max_bytes // (1024**2)} MB).")
     with open(path, "rb") as f:
-        head = f.read(16)
+        head = f.read(512)
     if not _check_magic_for_extension(ext, head):
         raise SecurityError(
             f"El contenido del fichero no coincide con una cabecera binaria válida para la extensión '{ext}'."

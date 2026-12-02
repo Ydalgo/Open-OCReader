@@ -14,7 +14,7 @@ taskkill /F /T /IM Open_OCReader_Server.exe >nul 2>nul
 taskkill /F /T /IM llama-server.exe >nul 2>nul
 timeout /t 1 /nobreak >nul
 
-call "%~dp0scripts\windows\ensure_python.bat"
+call "%~dp0herramientas\windows\ensure_python.bat"
 if errorlevel 1 (
     pause
     exit /b 1

@@ -35,15 +35,15 @@ RUN python -m pip install --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements-server.txt
 
 COPY src/ /app/src/
-COPY ico/ /app/ico/
+COPY recursos/ico/ /app/recursos/ico/
 COPY LICENSE README.md /app/
 
-RUN mkdir -p /app/models /app/bin /app/cache /app/logs /app/config && \
+RUN mkdir -p /app/datos/modelos /app/binarios /app/datos/cache /app/datos/logs /app/datos/config && \
     chown -R ocreader:ocreader /app
 
 USER ocreader
 
-VOLUME ["/app/models", "/app/bin", "/app/cache", "/app/logs", "/app/config"]
+VOLUME ["/app/datos/modelos", "/app/binarios", "/app/datos/cache", "/app/datos/logs", "/app/datos/config"]
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

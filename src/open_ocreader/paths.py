@@ -2,13 +2,19 @@
 Resolución de rutas multiusuario y compatible con instalaciones en C:\\Program Files\\ (MSI)
 así como modo portable (USB / carpeta local) y código fuente.
 
-Regla de permisos en Windows:
-  - Modo portable / desarrollo (carpeta escribible): usa <base_dir>/{bin,models,logs,cache}.
+Regla de permisos en Windows (Estandar de Proyectos):
+  - Modo portable / desarrollo (carpeta escribible):
+      * binarios/          -> ejecutables externos (llama.cpp)
+      * datos/modelos/     -> modelos GGUF locales
+      * datos/cache/       -> cache SQLite AST
+      * datos/logs/        -> logs de aplicacion y servidor
+      * datos/config/      -> configuracion local (server.env)
+      * (con respaldo de lectura si existen rutas heredadas bin/, models/, logs/, cache/, config/)
   - Modo instalado vía MSI (C:\\Program Files\\Open OCReader\\, solo lectura para usuarios estándar):
-      * Datos compartidos de solo lectura (bin/, models/): busca primero en C:\\ProgramData\\Open OCReader\\
-        (donde el instalador MSI aprovisiona desde offline_repo\\ según el hardware) y si el usuario
-        descarga modelos nuevos sin privilegios de administrador, usa %LOCALAPPDATA%\\Open OCReader\\.
-      * Datos escribibles por usuario (logs/, cache/): siempre en %LOCALAPPDATA%\\Open OCReader\\.
+      * Datos compartidos de solo lectura: busca primero en C:\\ProgramData\\Open OCReader\\
+        (binarios/, datos/modelos/ o heredadas bin/, models/) y si el usuario descarga modelos
+        nuevos sin privilegios de administrador, usa %LOCALAPPDATA%\\Open OCReader\\.
+      * Datos escribibles por usuario: siempre en %LOCALAPPDATA%\\Open OCReader\\datos\\{logs,cache,config}.
   - Variable de entorno OPEN_OCREADER_DATA_DIR: permite a un administrador fijar una ruta personalizada.
 """
 
@@ -73,36 +79,69 @@ def get_shared_programdata_dir() -> Path:
     return Path("/var/lib/open-ocreader")
 
 
+def get_cache_dir() -> Path:
+    """Devuelve la carpeta escribible para cachés SQLite (`datos/cache/`)."""
+    d = get_user_data_dir() / "datos" / "cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_config_dir() -> Path:
+    """Devuelve la carpeta escribible para configuración local (`datos/config/`)."""
+    d = get_user_data_dir() / "datos" / "config"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def resolve_asset_dir(folder_name: str) -> Path:
     """
-    Resuelve la ruta efectiva de 'bin' o 'models' con compatibilidad total:
-      1. OPEN_OCREADER_DATA_DIR/<folder_name> (si existe variable de entorno).
-      2. <app_base_dir>/<folder_name> si existe y contiene ficheros (modo portable / dev).
-      3. <ProgramData>/Open OCReader/<folder_name> si el instalador MSI lo aprovisionó para todos los usuarios.
-      4. <user_data_dir>/<folder_name> (siempre escribible para descargas bajo demanda sin permisos admin).
+    Resuelve la ruta efectiva de activos locales ('binarios' o 'modelos') con compatibilidad total:
+      1. OPEN_OCREADER_DATA_DIR/<subpath> (si existe variable de entorno).
+      2. <app_base_dir>/<subpath> si existe y contiene ficheros (modo portable / dev).
+      3. <ProgramData>/Open OCReader/<subpath> si el instalador MSI lo aprovisionó para todos los usuarios.
+      4. Rutas heredadas (`bin/`, `models/`) si ya contenían ficheros de una instalación previa.
+      5. <user_data_dir>/<subpath> (siempre escribible para descargas bajo demanda sin permisos admin).
     """
+    norm = folder_name.strip().lower()
+    if norm in ("bin", "binarios"):
+        rel_primary = Path("binarios")
+        rel_legacy = Path("bin")
+    elif norm in ("models", "modelos", "datos/modelos"):
+        rel_primary = Path("datos") / "modelos"
+        rel_legacy = Path("models")
+    else:
+        rel_primary = Path(folder_name)
+        rel_legacy = Path(folder_name)
+
     env_dir = os.environ.get("OPEN_OCREADER_DATA_DIR", "").strip()
     if env_dir:
-        return Path(env_dir) / folder_name
+        return Path(env_dir) / rel_primary
 
     base = get_app_base_dir()
-    local_candidate = base / folder_name
-    if local_candidate.exists() and any(local_candidate.iterdir()):
-        return local_candidate
+    candidates = [
+        base / rel_primary,
+        base / rel_legacy,
+    ]
+    # Soporte para ejecutar desde dist/Open_OCReader/ o compilaciones/ en desarrollo
+    if base.parent.name in ("dist", "compilaciones"):
+        candidates.extend([
+            base.parent.parent / rel_primary,
+            base.parent.parent / rel_legacy,
+        ])
 
-    # Soporte para ejecutar desde dist/Open_OCReader/ o dist/Open_OCReader_Server/ en desarrollo
-    if base.parent.name == "dist":
-        parent_candidate = base.parent.parent / folder_name
-        if parent_candidate.exists() and any(parent_candidate.iterdir()):
-            return parent_candidate
+    shared_root = get_shared_programdata_dir()
+    candidates.extend([
+        shared_root / rel_primary,
+        shared_root / rel_legacy,
+    ])
 
-    shared_candidate = get_shared_programdata_dir() / folder_name
-    if shared_candidate.exists() and any(shared_candidate.iterdir()):
-        return shared_candidate
+    for cand in candidates:
+        if cand.exists() and any(cand.iterdir()):
+            return cand
 
-    # Si el directorio base es escribible (modo portable/dev), usar <base>/<folder_name>
+    # Si el directorio base es escribible (modo portable/dev), usar ruta estándar primaria
     if _is_dir_writable(base):
-        return local_candidate
+        return base / rel_primary
 
     # En instalación MSI de solo lectura sin aprovisionamiento previo -> %LOCALAPPDATA%\Open OCReader
-    return get_user_data_dir() / folder_name
+    return get_user_data_dir() / rel_primary

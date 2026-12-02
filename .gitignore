@@ -1,15 +1,32 @@
-# Byte-compiled / optimized / DLL files
+# === Zonas locales no versionadas (Estandar de Proyectos) ===
+runtime/
+binarios/
+datos/
+compilaciones/
+dist/
+build/
+
+# === Rutas locales heredadas (por compatibilidad defensiva) ===
+models/
+bin/
+logs/
+cache/
+config/
+offline_repo/
+
+# === Entornos virtuales y gestores de paquetes ===
+.venv/
+venv/
+env/
+ENV/
+node_modules/
+
+# === Byte-compiled / Python packaging ===
 __pycache__/
 *.py[cod]
 *$py.class
-
-# C extensions
 *.so
-
-# Distribution / packaging
 .Python
-build/
-dist/
 *.spec
 develop-eggs/
 downloads/
@@ -25,46 +42,43 @@ wheels/
 .installed.cfg
 *.egg
 
-# Virtual environments & embedded runtime
-venv/
-.venv/
-runtime/
-env/
-ENV/
-.env
+# === Bases de datos, logs y artefactos temporales ===
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.part
+*.tmp
+*.gguf
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# IDEs
+# === Salidas de prueba locales ===
+*_ocr.*
+!src/open_ocreader/ai/handwriting_ocr.py
+*resultado*
+test_sample/
+test_output/
+
+# === Secretos y credenciales (nunca subir a Git) ===
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+id_rsa*
+credentials*
+*credentials*
+secrets*
+*token*
+
+# === Editores y sistema operativo ===
+.DS_Store
+Thumbs.db
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# Output test files
-*_ocr.*
-!src/open_ocreader/ai/handwriting_ocr.py
-*resultado*
-test_sample/*_ocr.*
-test_sample/documento_2paginas.pdf
-test_sample/resultado_*.pdf
-test_output/
-
-# Modelos de IA, cachés locales y binarios portables (se descargan/generan automáticamente)
-models/
-bin/
-logs/
-cache/
-config/
-offline_repo/
-*.log
-*.gguf
-
-# Secretos y credenciales (NUNCA versionar)
-.env
-.env.*
-*.key
-*.pem
-*.p12
-*.pfx
-*.secret
-*credentials*
-*token*

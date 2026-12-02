@@ -16,11 +16,11 @@ import tarfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
-import requests
-from huggingface_hub import hf_hub_download
-from PIL import Image
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 from ..logger import get_logger, get_logs_dir
+
+if TYPE_CHECKING:
+    from PIL import Image
 from ..security import (
     SecurityError,
     generate_token,
@@ -82,11 +82,11 @@ class LlamaRuntimeManager:
         self.MMPROJ_FILENAME = self.tier.mmproj_filename
 
         if base_dir is None:
-            self.bin_root = resolve_asset_dir("bin")
-            self.models_dir = resolve_asset_dir("models")
+            self.bin_root = resolve_asset_dir("binarios")
+            self.models_dir = resolve_asset_dir("modelos")
         else:
-            self.bin_root = self.base_dir / "bin"
-            self.models_dir = self.base_dir / "models"
+            self.bin_root = self.base_dir / "binarios"
+            self.models_dir = self.base_dir / "datos" / "modelos"
 
         self.bin_dir = self.bin_root / self.platform_key
 
@@ -204,6 +204,7 @@ class LlamaRuntimeManager:
             return self.server_executable
 
         selected_source = source or self.preferred_model_source
+        import requests
         asset_url = None
         asset_name = None
         asset_digest = None
@@ -338,6 +339,7 @@ class LlamaRuntimeManager:
 
     def check_llama_update(self) -> Dict[str, Any]:
         """Comprueba si existe una versión más reciente de llama.cpp en GitHub Releases."""
+        import requests
         version_file = self.bin_dir / "version.txt"
         installed = version_file.read_text(encoding="utf-8").strip() if version_file.exists() else "desconocida"
         try:
@@ -385,6 +387,8 @@ class LlamaRuntimeManager:
             progress_cb("✓ Modelo Qwen3-VL-4B-Instruct listo para usar offline.")
 
     def _download_models_from_huggingface(self, progress_cb: Optional[Callable[[str], None]] = None):
+        from huggingface_hub import hf_hub_download
+
         if not self.model_path.exists():
             if progress_cb:
                 progress_cb(f"Descargando desde Hugging Face (Oficial): {self.MODEL_FILENAME}...")
@@ -404,6 +408,8 @@ class LlamaRuntimeManager:
             )
 
     def _download_models_from_github(self, progress_cb: Optional[Callable[[str], None]] = None):
+        import requests
+
         if progress_cb:
             progress_cb("Consultando Releases en GitHub (Ydalgo/Open-OCReader)...")
 
@@ -435,6 +441,8 @@ class LlamaRuntimeManager:
         progress_cb: Optional[Callable[[str], None]] = None,
         label: str = "",
     ):
+        import requests
+
         if not url.lower().startswith("https://"):
             raise SecurityError(f"Descarga bloqueada: solo se permiten URLs HTTPS ({url}).")
         tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
@@ -576,6 +584,7 @@ class LlamaRuntimeManager:
 
         health_url = f"http://127.0.0.1:{self.port}/health"
         deadline = time.time() + 120.0
+        import requests
 
         while time.time() < deadline:
             ret_code = self.server_process.poll()
@@ -640,6 +649,8 @@ class LlamaRuntimeManager:
         if progress_cb:
             progress_cb(f"Descargando modelo de embeddings '{self.tier.embed_label}' ({self.tier.embed_filename})...")
         try:
+            from huggingface_hub import hf_hub_download
+
             hf_hub_download(
                 repo_id=self.tier.embed_repo,
                 filename=self.tier.embed_filename,
@@ -726,6 +737,7 @@ class LlamaRuntimeManager:
 
         health_url = f"http://127.0.0.1:{self.embed_port}/health"
         deadline = time.time() + 45.0
+        import requests
         while time.time() < deadline:
             if self.embed_process.poll() is not None:
                 self.stop_embed_server()
@@ -762,6 +774,7 @@ class LlamaRuntimeManager:
         vectors: List[List[float]] = []
 
         try:
+            import requests
             # Procesar en mini-lotes de 16 con progreso en tiempo real
             total_t = len(texts)
             for i in range(0, total_t, 16):
@@ -846,6 +859,7 @@ class LlamaRuntimeManager:
             progress_cb("⏳ Evaluando contexto en Qwen3-VL (preparando respuesta)...")
 
         t0 = time.perf_counter()
+        import requests
         resp = requests.post(url, json=payload, headers=headers, timeout=240, stream=True)
         if resp.status_code >= 400:
             err_detail = resp.text[:500]
@@ -896,8 +910,87 @@ class LlamaRuntimeManager:
         data = resp.json()
         return data["choices"][0]["message"]["content"].strip()
 
+    def evaluate_prompt_logprobs(
+        self,
+        text: str,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Optional[List[float]]:
+        """
+        Evalúa la log-probabilidad por token del texto de entrada usando llama-server
+        (sin generar texto) para calcular perplejidad real y varianza local.
+        Devuelve lista de logprobs o None si no está disponible.
+        """
+        clean = (text or "").strip()
+        if not clean:
+            return None
+        try:
+            import math
+            import requests
+
+            self.start_server(progress_cb=progress_cb)
+            headers = {"Authorization": f"Bearer {self._server_api_key}"}
+            prompt_slice = clean[:3500]
+
+            # 1. Endpoint OpenAI-compatible /v1/completions con echo=True + logprobs
+            url_v1 = f"http://127.0.0.1:{self.port}/v1/completions"
+            payload_v1 = {
+                "model": "qwen3-vl-4b",
+                "prompt": prompt_slice,
+                "max_tokens": 1,
+                "echo": True,
+                "logprobs": 1,
+                "temperature": 0.0,
+            }
+            resp = requests.post(url_v1, json=payload_v1, headers=headers, timeout=60)
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    lp_obj = choices[0].get("logprobs") or {}
+                    tok_lps = lp_obj.get("token_logprobs")
+                    if isinstance(tok_lps, list) and len(tok_lps) > 4:
+                        # Excluir último elemento si corresponde al token generado por max_tokens=1
+                        raw_lps = tok_lps[:-1] if len(tok_lps) > 5 else tok_lps
+                        vals = [float(x) for x in raw_lps if x is not None and math.isfinite(float(x))]
+                        if len(vals) >= 4:
+                            return vals
+
+            # 2. Respaldo nativo llama.cpp /completion con n_probs
+            url_nat = f"http://127.0.0.1:{self.port}/completion"
+            payload_nat = {
+                "prompt": prompt_slice,
+                "n_predict": 1,
+                "n_probs": 1,
+                "cache_prompt": False,
+                "temperature": 0.0,
+            }
+            resp2 = requests.post(url_nat, json=payload_nat, headers=headers, timeout=60)
+            if resp2.status_code == 200:
+                d2 = resp2.json()
+                probs_list = d2.get("prompt_probabilities") or d2.get("completion_probabilities")
+                if isinstance(probs_list, list) and len(probs_list) >= 4:
+                    vals2: List[float] = []
+                    for item in probs_list:
+                        if not isinstance(item, dict):
+                            continue
+                        if "logprob" in item and item["logprob"] is not None:
+                            v = float(item["logprob"])
+                            if math.isfinite(v):
+                                vals2.append(v)
+                        elif "top_logprobs" in item and isinstance(item["top_logprobs"], list) and item["top_logprobs"]:
+                            v = float(item["top_logprobs"][0].get("logprob", 0.0))
+                            if math.isfinite(v):
+                                vals2.append(v)
+                    if len(vals2) >= 4:
+                        return vals2
+        except Exception as exc:
+            logger.debug(f"evaluate_prompt_logprobs no disponible: {exc}")
+        return None
+
     @staticmethod
-    def pil_image_to_base64_uri(image: Image.Image, max_side: int = 1600) -> str:
+    def pil_image_to_base64_uri(image: "Image.Image", max_side: int = 1600) -> str:
+        from PIL import Image
+
         img = image.convert("RGB")
         if max(img.size) > max_side:
             img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)

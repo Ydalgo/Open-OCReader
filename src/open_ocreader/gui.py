@@ -57,17 +57,9 @@ except ImportError:
 
 
 def _resolve_ico_dir() -> Path | None:
-    """Localiza el directorio de recursos gráficos 'ico/' en modo fuente o compilado."""
-    candidates = []
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        candidates.extend([exe_dir / "ico", exe_dir / "_internal" / "ico"])
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            candidates.append(Path(meipass) / "ico")
-    else:
-        candidates.append(Path(__file__).resolve().parent.parent.parent / "ico")
-    return next((d for d in candidates if d.exists()), None)
+    """Localiza el directorio de recursos gráficos (`recursos/ico/` o `ico/` heredado)."""
+    from .gui_common import resolve_ico_dir
+    return resolve_ico_dir()
 
 
 def _strip_leading_emoji(text: str) -> str:

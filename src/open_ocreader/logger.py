@@ -50,10 +50,10 @@ def ensure_standard_streams():
 
 
 def get_logs_dir() -> Path:
-    """Obtiene y crea la carpeta de logs en una ruta escribible (portable o %LOCALAPPDATA% en MSI)."""
+    """Obtiene y crea la carpeta de logs (`datos/logs/`) en una ruta escribible."""
     from .paths import get_user_data_dir
 
-    logs_dir = get_user_data_dir() / "logs"
+    logs_dir = get_user_data_dir() / "datos" / "logs"
     try:
         logs_dir.mkdir(parents=True, exist_ok=True)
     except Exception:

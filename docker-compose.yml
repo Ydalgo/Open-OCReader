@@ -31,11 +31,11 @@ services:
       - HF_HUB_DISABLE_TELEMETRY=1
       - DO_NOT_TRACK=1
     volumes:
-      - ./models:/app/models
-      - ./bin:/app/bin
-      - ./cache:/app/cache
-      - ./logs:/app/logs
-      - ./config:/app/config
+      - ./datos/modelos:/app/datos/modelos
+      - ./binarios:/app/binarios
+      - ./datos/cache:/app/datos/cache
+      - ./datos/logs:/app/datos/logs
+      - ./datos/config:/app/datos/config
     mem_limit: ${OCREADER_MEM_LIMIT:-8g}
 
   caddy-https:
@@ -53,9 +53,9 @@ services:
       - OCREADER_DOMAIN=${OCREADER_DOMAIN:-:443}
       - OCREADER_TLS_MODE=${OCREADER_TLS_MODE:-internal}
     volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./config/caddy_data:/data
-      - ./config/caddy_config:/config
+      - ./herramientas/deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./datos/config/caddy_data:/data
+      - ./datos/config/caddy_config:/config
 
   nginx-tls13:
     image: nginx:1.27-alpine
@@ -70,5 +70,5 @@ services:
       - "8443:443"
       - "8080:80"
     volumes:
-      - ./deploy/nginx_docker_tls13.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./deploy/certs:/etc/ssl/custom:ro
+      - ./herramientas/deploy/nginx_docker_tls13.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./herramientas/deploy/certs:/etc/ssl/custom:ro

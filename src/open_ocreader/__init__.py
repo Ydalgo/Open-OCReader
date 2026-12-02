@@ -2,20 +2,41 @@
 Open OCReader - Suite de digitalización y análisis documental 100% offline.
 """
 
-from .engine import OCREngine, OCRBox
-from .document_loader import DocumentLoader, PageData
-from .converter import DocumentConverter, ConversionResult
-from .formats.pdf_builder import build_sandwich_pdf
-from .formats.docx_builder import build_docx
-from .formats.excel_builder import build_excel
-from .formats.txt_builder import build_txt
-from .formats.json_builder import build_json
+import importlib
 
-OpenOCReaderGUI = None
-try:
-    from .gui import OpenOCReaderGUI  # noqa: F401
-except ImportError:
-    pass
+_LAZY_EXPORTS = {
+    "OCREngine": (".engine", "OCREngine"),
+    "OCRBox": (".engine", "OCRBox"),
+    "DocumentLoader": (".document_loader", "DocumentLoader"),
+    "PageData": (".document_loader", "PageData"),
+    "DocumentConverter": (".converter", "DocumentConverter"),
+    "ConversionResult": (".converter", "ConversionResult"),
+    "build_sandwich_pdf": (".formats.pdf_builder", "build_sandwich_pdf"),
+    "build_docx": (".formats.docx_builder", "build_docx"),
+    "build_excel": (".formats.excel_builder", "build_excel"),
+    "build_txt": (".formats.txt_builder", "build_txt"),
+    "build_json": (".formats.json_builder", "build_json"),
+}
+
+
+def __getattr__(name: str):
+    """Carga diferida (PEP 562) para evitar importar todo el stack OCR/PDF al arrancar la GUI."""
+    if name == "OpenOCReaderGUI":
+        try:
+            mod = importlib.import_module(".gui", __name__)
+            val = getattr(mod, "OpenOCReaderGUI", None)
+        except ImportError:
+            val = None
+        globals()[name] = val
+        return val
+    target = _LAZY_EXPORTS.get(name)
+    if target is not None:
+        mod_path, attr = target
+        mod = importlib.import_module(mod_path, __name__)
+        val = getattr(mod, attr)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def launch_gui(engine: str = "auto", *args, **kwargs):

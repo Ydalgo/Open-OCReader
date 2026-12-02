@@ -6,6 +6,7 @@ Inspirado en la arquitectura de observación de hardware de GuarIdA.
 """
 
 import ctypes
+import functools
 import os
 import platform
 import shutil
@@ -225,6 +226,7 @@ def detect_cuda_support() -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=4)
 def get_hardware_profile(force_cpu: bool = False) -> HardwareProfile:
     """Analiza el sistema actual y devuelve el perfil completo de ejecución y modelos IA."""
     sistema = platform.system()

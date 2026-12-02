@@ -26,15 +26,15 @@ case "$CMD" in
     docker compose logs -f --tail=100
     ;;
   update)
-    echo "[Open OCReader] Actualizando imagen y reiniciando sin perder models/ ni config/..."
+    echo "[Open OCReader] Actualizando imagen y reiniciando sin perder datos/modelos/ ni datos/config/..."
     docker compose $PROFILE_FLAG pull || docker compose $PROFILE_FLAG build
     docker compose $PROFILE_FLAG up -d
     ;;
   key)
-    if [[ -f "config/server.env" ]]; then
-      cat config/server.env
+    if [[ -f "datos/config/server.env" ]]; then
+      cat datos/config/server.env
     else
-      echo "Aún no se ha generado config/server.env (arranca el servidor primero)."
+      echo "Aún no se ha generado datos/config/server.env (arranca el servidor primero)."
     fi
     ;;
   *)

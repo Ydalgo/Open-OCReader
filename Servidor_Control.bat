@@ -35,7 +35,7 @@ if /I "%CMD%"=="update" (
     exit /b %errorlevel%
 )
 if /I "%CMD%"=="key" (
-    if exist "config\server.env" (type "config\server.env") else (echo Aun no existe config\server.env)
+    if exist "datos\config\server.env" (type "datos\config\server.env") else (echo Aun no existe datos\config\server.env)
     exit /b 0
 )
 
@@ -48,8 +48,8 @@ echo   2. Iniciar servidor con HTTPS automatico para moviles (Caddy 8443)
 echo   3. Parar servidor
 echo   4. Reiniciar servidor
 echo   5. Ver estado y logs
-echo   6. Actualizar servidor (sin perder models/ ni config/)
-echo   7. Mostrar clave API guardada (config\server.env)
+echo   6. Actualizar servidor (sin perder datos\modelos\ ni datos\config\)
+echo   7. Mostrar clave API guardada (datos\config\server.env)
 echo.
 set /p "OPT=Elige una opcion (1-7): "
 if "%OPT%"=="1" set "CMD=start" & set "ARG2=" & goto dispatch

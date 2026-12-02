@@ -113,16 +113,22 @@ LEGAL_COMPLIANCE_TEXT = (
 
 
 def resolve_ico_dir() -> Optional[Path]:
-    """Localiza el directorio de recursos gráficos 'ico/' en modo fuente o compilado."""
+    """Localiza el directorio de recursos gráficos (`recursos/ico/`) en modo fuente o compilado."""
     candidates = []
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        candidates.extend([exe_dir / "ico", exe_dir / "_internal" / "ico"])
+        candidates.extend([
+            exe_dir / "recursos" / "ico",
+            exe_dir / "_internal" / "recursos" / "ico",
+            exe_dir / "ico",
+            exe_dir / "_internal" / "ico",
+        ])
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
-            candidates.append(Path(meipass) / "ico")
+            candidates.extend([Path(meipass) / "recursos" / "ico", Path(meipass) / "ico"])
     else:
-        candidates.append(Path(__file__).resolve().parent.parent.parent / "ico")
+        root = Path(__file__).resolve().parent.parent.parent
+        candidates.extend([root / "recursos" / "ico", root / "ico"])
     return next((d for d in candidates if d.exists()), None)
 
 

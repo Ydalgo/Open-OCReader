@@ -30,7 +30,7 @@ jobs:
           pip install -r requirements.txt pyinstaller
 
       - name: Build Portable ZIP (Open_OCReader-Portable-win64.zip)
-        run: python scripts/windows/build_portable.py --compiler pyinstaller
+        run: python herramientas/windows/build_portable.py --compiler pyinstaller
 
       - name: Set up .NET 8 SDK for WiX Toolset v5
         uses: actions/setup-dotnet@v4
@@ -38,17 +38,17 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Build Windows Enterprise MSI
-        run: python scripts/windows/build_msi.py --compiler pyinstaller
+        run: python herramientas/windows/build_msi.py --compiler pyinstaller
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release-assets
           path: |
-            dist/Open_OCReader-Portable-win64.zip
-            dist/Open_OCReader-Portable-win64.zip.sha256
-            dist/Open_OCReader_Enterprise_Kit/*.msi
-            dist/Open_OCReader_Enterprise_Kit/SHA256SUMS.txt
+            compilaciones/Open_OCReader-Portable-win64.zip
+            compilaciones/Open_OCReader-Portable-win64.zip.sha256
+            compilaciones/Open_OCReader_Enterprise_Kit/*.msi
+            compilaciones/Open_OCReader_Enterprise_Kit/SHA256SUMS.txt
 
   build-docker:
     name: Docker Image (GHCR)

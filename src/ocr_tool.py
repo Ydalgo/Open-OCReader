@@ -15,7 +15,7 @@ Uso:
 import argparse
 import sys
 from pathlib import Path
-from open_ocreader import DocumentConverter, DocumentLoader, OCREngine, launch_gui, __version__
+from open_ocreader import launch_gui, __version__
 
 
 def hide_console_window():
@@ -37,6 +37,8 @@ def extract_full_text(
     verbose: bool = True,
 ) -> str:
     """Extrae el texto completo del documento (texto nativo si es PDF buscable, o OCR/Qwen3-VL)."""
+    from open_ocreader import DocumentLoader
+
     cb = print if verbose else None
     text, _stats = DocumentLoader.extract_text_smart(
         str(input_path),
@@ -92,9 +94,9 @@ def main():
     )
     parser.add_argument(
         "--ai",
-        choices=["summarize", "translate", "anonymize", "ask"],
+        choices=["summarize", "translate", "anonymize", "ask", "detect_ai"],
         default=None,
-        help="Ejecuta una acción de IA local sobre el documento: summarize, translate, anonymize, ask.",
+        help="Ejecuta una acción de IA local sobre el documento: summarize, translate, anonymize, ask, detect_ai.",
     )
     parser.add_argument(
         "--question",
@@ -115,7 +117,7 @@ def main():
     parser.add_argument("-q", "--quiet", action="store_true", help="Modo silencioso.")
     parser.add_argument("--clear-logs", action="store_true", help="Limpia todos los archivos de log.")
     parser.add_argument("--clear-cache", action="store_true", help="Limpia cachés y archivos temporales.")
-    parser.add_argument("--clean-reinstall", action="store_true", help="Borra build/, dist/, bin/ y reinstala llama.cpp y dependencias.")
+    parser.add_argument("--clean-reinstall", action="store_true", help="Borra build/, dist/, binarios/ y reinstala llama.cpp y dependencias.")
     parser.add_argument("--check-update", action="store_true", help="Comprueba si hay una nueva versión en GitHub.")
     parser.add_argument("--update", action="store_true", help="Actualiza el proyecto desde GitHub sin desinstalar.")
     parser.add_argument(
@@ -180,6 +182,35 @@ def main():
 
     try:
         # Caso 1: Modo IA Semántica o Manuscrito puro a texto/IA
+        if args.ai == "detect_ai":
+            from open_ocreader.ai import AIDetector, export_ai_detection_report
+
+            cb = print if verbose else None
+            report = AIDetector().analyze_file(str(input_path), progress_cb=cb)
+            if args.output:
+                out_ext = Path(args.output).suffix.lower().lstrip(".")
+                if out_ext in ("html", "pdf", "docx", "json"):
+                    out_p = export_ai_detection_report(report, args.output, out_ext)
+                    if verbose:
+                        print(f"[Open OCReader] Informe guardado en: {out_p}")
+                    return
+            lines = [
+                f"Archivo: {report.file_name} | {report.ai_percentage:.1f}% probable IA / {report.human_percentage:.1f}% probable humano",
+                f"Fiabilidad: {report.confidence_label}",
+                f"Motores: {', '.join(report.engines_used)}",
+                report.disclaimer,
+                "",
+            ]
+            for s in report.segments:
+                lines.append(f"[Bloque #{s.index} | {s.verdict} | {s.ai_probability:.0f}% IA] {s.text[:160]}...")
+                lines.append("  Motivos: " + "; ".join(s.reasons))
+            result_text = "\n".join(lines)
+            if args.output:
+                Path(args.output).write_text(result_text, encoding="utf-8")
+            else:
+                print(result_text)
+            return
+
         if args.ai or args.handwriting:
             cb = print if verbose else None
             text = extract_full_text(
@@ -227,6 +258,8 @@ def main():
             return
 
         # Caso 2: Conversión estructural estándar
+        from open_ocreader import DocumentConverter
+
         selected_format = args.format
         if args.output:
             out_ext = Path(args.output).suffix.lower().lstrip(".")

@@ -8,7 +8,7 @@ echo   Open OCReader - Generador de Version Portable (Todo Preparado)
 echo ====================================================================
 echo.
 
-call "%~dp0scripts\windows\ensure_python.bat"
+call "%~dp0herramientas\windows\ensure_python.bat"
 if errorlevel 1 (
     pause
     exit /b 1
@@ -18,7 +18,7 @@ set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
 "%PYTHON_EXE%" -c "import open_ocreader, PySide6, huggingface_hub" >nul 2>&1
 if errorlevel 1 (
     echo [Preparacion] Instalando dependencias base...
-    call "%~dp0scripts\windows\ensure_python.bat" --install-deps
+    call "%~dp0herramientas\windows\ensure_python.bat" --install-deps
     if errorlevel 1 (
         pause
         exit /b 1
@@ -31,6 +31,6 @@ if errorlevel 1 (
     "%PYTHON_EXE%" -m pip install pyinstaller --no-warn-script-location
 )
 
-"%PYTHON_EXE%" "%~dp0scripts\windows\build_portable.py" %*
+"%PYTHON_EXE%" "%~dp0herramientas\windows\build_portable.py" %*
 echo.
 pause

@@ -13,6 +13,7 @@ Ventajas clave sobre Tkinter en Windows, Linux y macOS:
 from __future__ import annotations
 
 import atexit
+import html as _html
 import os
 import re
 import sys
@@ -36,6 +37,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QFontDatabase,
     QIcon,
@@ -63,15 +65,20 @@ from PySide6.QtWidgets import (
     QLayoutItem,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
+    QStackedWidget,
     QTabWidget,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -84,8 +91,6 @@ from .accessibility import (
     get_accessible_palette,
     get_tts_engine,
 )
-from .converter import DocumentConverter
-from .document_loader import DocumentLoader
 from .gui_common import (
     COMPRESSION_LABELS,
     EXPORT_CONV_FORMATS,
@@ -108,6 +113,8 @@ from .i18n import (
     tr,
 )
 from .logger import get_logger, get_logs_dir
+from .office_loader import classify_file_category
+from .security import ALLOWED_INPUT_EXTENSIONS
 
 logger = get_logger("gui_qt")
 
@@ -326,6 +333,226 @@ class _DropZoneFrame(QFrame):
             event.acceptProposedAction()
             return
         event.ignore()
+
+
+class _ChatDocsListWidget(QListWidget):
+    """Lista de documentos del Chat con soporte integrado de arrastrar/soltar y estado vacío guiado."""
+
+    files_dropped = Signal(list)
+    empty_double_clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("chatDocsList")
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QListWidget.DropOnly)
+        self.setSelectionMode(QListWidget.ExtendedSelection)
+        self._empty_text = (
+            "📥 Arrastra aquí documentos, hojas de cálculo o carpetas\n"
+            "(PDF, Excel, Calc, Word, CSV, PowerPoint, imágenes...)\n"
+            "o haz doble clic / pulsa «Añadir archivos»"
+        )
+
+    def _set_dragging(self, active: bool):
+        if bool(self.property("dragging")) != active:
+            self.setProperty("dragging", active)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            self._set_dragging(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._set_dragging(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self._set_dragging(False)
+        urls = event.mimeData().urls()
+        dropped = [u.toLocalFile() for u in urls if u.toLocalFile() and Path(u.toLocalFile()).exists()]
+        if dropped:
+            self.files_dropped.emit(dropped)
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.count() == 0:
+            self.empty_double_clicked.emit()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.count() == 0:
+            p = QPainter(self.viewport())
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            p.setPen(self.palette().placeholderText().color())
+            rect = self.viewport().rect().adjusted(14, 10, -14, -10)
+            p.drawText(rect, Qt.AlignCenter | Qt.TextWordWrap, self._empty_text)
+            p.end()
+
+
+class _ChatInputEdit(QPlainTextEdit):
+    """Compositor de chat multilínea: Enter envía, Shift+Enter inserta salto de línea."""
+
+    send_requested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("chatComposerInput")
+        self.setPlaceholderText("Escribe tu pregunta sobre los documentos marcados... (Enter envía, Shift+Enter nueva línea)")
+        self.setMinimumHeight(46)
+        self.setMaximumHeight(92)
+        self.setTabChangesFocus(True)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
+            event.accept()
+            self.send_requested.emit()
+            return
+        super().keyPressEvent(event)
+
+
+def _format_inline_md(text: str, accent_col: str, badge_bg: str) -> str:
+    """Escapa HTML y formatea negritas, cursivas, código inline y citas [DOC-N...]."""
+    esc = _html.escape(text)
+    esc = re.sub(r"`([^`]+)`", r'<code style="background:rgba(127,127,127,0.16);padding:1px 4px;border-radius:3px;">\1</code>', esc)
+    esc = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", esc)
+    esc = re.sub(r"\*([^*]+)\*", r"<i>\1</i>", esc)
+    esc = re.sub(
+        r"(\[DOC-\d+[^\]]*\])",
+        rf'<span style="background:{badge_bg};color:{accent_col};font-weight:bold;padding:1px 5px;border-radius:4px;">\1</span>',
+        esc,
+    )
+    return esc
+
+
+def _markdown_to_html(md_text: str, palette: Dict[str, str]) -> str:
+    """Convierte Markdown básico (encabezados, listas, código y tablas) a HTML limpio para QTextBrowser."""
+    if not md_text:
+        return ""
+    lines = md_text.splitlines()
+    out: List[str] = []
+    accent = palette.get("accent", "#2563eb")
+    muted = palette.get("muted", "#64748b")
+    border = palette.get("muted", "#94a3b8")
+    badge_bg = "rgba(37, 99, 235, 0.14)" if palette.get("is_dark") != "1" else "rgba(96, 165, 250, 0.18)"
+
+    i = 0
+    n = len(lines)
+    in_code = False
+    code_buf: List[str] = []
+
+    while i < n:
+        raw = lines[i]
+        stripped = raw.strip()
+
+        if stripped.startswith("```"):
+            if not in_code:
+                in_code = True
+                code_buf = []
+            else:
+                in_code = False
+                code_html = _html.escape("\n".join(code_buf))
+                out.append(
+                    f'<pre style="background:rgba(127,127,127,0.12);padding:8px;border-radius:6px;'
+                    f'font-family:monospace;white-space:pre-wrap;">{code_html}</pre>'
+                )
+            i += 1
+            continue
+
+        if in_code:
+            code_buf.append(raw)
+            i += 1
+            continue
+
+        # Detectar tabla Markdown (| a | b |)
+        if stripped.startswith("|") and "|" in stripped[1:]:
+            tbl_lines: List[str] = []
+            while i < n and lines[i].strip().startswith("|"):
+                tbl_lines.append(lines[i].strip())
+                i += 1
+            if len(tbl_lines) >= 2:
+                rows_cells: List[List[str]] = []
+                for idx_r, tl in enumerate(tbl_lines):
+                    parts = [c.strip() for c in tl.strip("|").split("|")]
+                    if idx_r == 1 and all(re.fullmatch(r"[:\- ]+", p or "-") for p in parts):
+                        continue
+                    rows_cells.append(parts)
+                if rows_cells:
+                    tbl_html = [
+                        f'<table cellspacing="0" cellpadding="5" style="border-collapse:collapse;margin:6px 0;width:100%;border:1px solid {border};">'
+                    ]
+                    for r_i, cells in enumerate(rows_cells):
+                        tag = "th" if r_i == 0 else "td"
+                        bg = f"background:{badge_bg};" if r_i == 0 else ""
+                        row_cells_html = "".join(
+                            f'<{tag} style="border:1px solid {border};{bg}text-align:left;">{_format_inline_md(c, accent, badge_bg)}</{tag}>'
+                            for c in cells
+                        )
+                        tbl_html.append(f"<tr>{row_cells_html}</tr>")
+                    tbl_html.append("</table>")
+                    out.append("".join(tbl_html))
+                continue
+
+        if not stripped:
+            out.append("<br/>")
+            i += 1
+            continue
+
+        m_head = re.match(r"^(#{1,4})\s+(.*)$", stripped)
+        if m_head:
+            lvl = len(m_head.group(1))
+            sz = {1: "1.15em", 2: "1.08em", 3: "1.03em", 4: "1.0em"}.get(lvl, "1.0em")
+            out.append(
+                f'<div style="font-weight:bold;font-size:{sz};color:{accent};margin:6px 0 3px 0;">'
+                f'{_format_inline_md(m_head.group(2), accent, badge_bg)}</div>'
+            )
+            i += 1
+            continue
+
+        if re.match(r"^[-*•]\s+", stripped):
+            items: List[str] = []
+            while i < n and re.match(r"^\s*[-*•]\s+", lines[i]):
+                item_txt = re.sub(r"^\s*[-*•]\s+", "", lines[i]).strip()
+                items.append(f"<li>{_format_inline_md(item_txt, accent, badge_bg)}</li>")
+                i += 1
+            out.append(f'<ul style="margin:3px 0 6px 18px;padding-left:0;">{"".join(items)}</ul>')
+            continue
+
+        if re.match(r"^\d+[\.\)]\s+", stripped):
+            items = []
+            while i < n and re.match(r"^\s*\d+[\.\)]\s+", lines[i]):
+                item_txt = re.sub(r"^\s*\d+[\.\)]\s+", "", lines[i]).strip()
+                items.append(f"<li>{_format_inline_md(item_txt, accent, badge_bg)}</li>")
+                i += 1
+            out.append(f'<ol style="margin:3px 0 6px 18px;padding-left:0;">{"".join(items)}</ol>')
+            continue
+
+        if stripped.startswith(">"):
+            quote_txt = stripped.lstrip("> ").strip()
+            out.append(
+                f'<div style="border-left:3px solid {muted};padding-left:8px;color:{muted};margin:3px 0;">'
+                f'{_format_inline_md(quote_txt, accent, badge_bg)}</div>'
+            )
+            i += 1
+            continue
+
+        out.append(f'<div style="margin:2px 0;">{_format_inline_md(stripped, accent, badge_bg)}</div>')
+        i += 1
+
+    return "".join(out)
 
 
 def _paint_icon(draw_fn: Callable[[QPainter], None], size_px: int) -> QIcon:
@@ -748,7 +975,7 @@ def _build_qt_stylesheet(
             selection-background-color: {p["accent"]};
             selection-color: {p["bg"]};
         }}
-        QTextEdit, QListWidget {{
+        QTextEdit, QListWidget, QTextBrowser, QPlainTextEdit {{
             background-color: {p["input_bg"]};
             color: {p["input_fg"]};
             border: {2 if is_hc else 1}px solid {border_col};
@@ -757,8 +984,63 @@ def _build_qt_stylesheet(
             selection-background-color: {p["accent"]};
             selection-color: {p["bg"]};
         }}
-        QTextEdit:focus, QListWidget:focus {{
+        QTextEdit:focus, QListWidget:focus, QTextBrowser:focus, QPlainTextEdit:focus {{
             border: 2px solid {p["focus_ring"]};
+        }}
+        QListWidget#chatDocsList {{
+            border: 2px dashed {p["drop_border"]};
+            border-radius: 8px;
+            background-color: {p["input_bg"]};
+            padding: 4px;
+        }}
+        QListWidget#chatDocsList[dragging="true"] {{
+            background-color: {p["drop_bg"]};
+            border-color: {p["accent"]};
+        }}
+        QListWidget#chatDocsList::item {{
+            padding: 5px 6px;
+            border-radius: 4px;
+        }}
+        QListWidget#chatDocsList::item:selected {{
+            background-color: {p["btn_active"]};
+            color: {p["fg"]};
+        }}
+        QTextBrowser#chatHistory {{
+            background-color: {p["input_bg"]};
+            border: {2 if is_hc else 1}px solid {border_col};
+            border-radius: 8px;
+            padding: 8px;
+        }}
+        QFrame#chatComposer {{
+            background-color: {p["tab_bg"]};
+            border: {2 if is_hc else 1}px solid {border_col};
+            border-radius: 8px;
+            padding: 6px;
+        }}
+        QPlainTextEdit#chatComposerInput {{
+            border: 1px solid {border_col};
+            border-radius: 6px;
+            background-color: {p["input_bg"]};
+            padding: 6px 8px;
+        }}
+        QLabel#toolBadge, QLabel#chatScopePill {{
+            background-color: {p["tab_sel_bg"]};
+            color: {p["accent"]};
+            border: 1px solid {p["accent"]};
+            border-radius: 10px;
+            padding: 2px 10px;
+            font-weight: bold;
+            font-size: {max(8, ui_size - 1)}pt;
+        }}
+        QPushButton#chatChipBtn {{
+            border-radius: 12px;
+            padding: 3px 10px;
+            min-height: 22px;
+            font-size: {max(8, ui_size - 1)}pt;
+        }}
+        QSplitter::handle {{
+            background-color: {border_col};
+            border-radius: 2px;
         }}
         QCheckBox, QRadioButton {{
             spacing: {chk_sp};
@@ -908,6 +1190,11 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         self.chat_engine = None
         self.chat_doc_paths: List[str] = []
+        self.chat_selected_paths: set[str] = set()
+        self._chat_ui_messages: List[dict] = []
+        self._current_tool_action: str = "convert"
+        self.last_detect_report = None
+        self.last_detect_reports = []
         self.last_ai_turn_record = None
         self.ai_turn_records = []
         self._a11y_dlg: Optional[QDialog] = None
@@ -923,14 +1210,14 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.resize(win_w, win_h)
         self.setMinimumSize(680, 520)
 
-        self._icons = _build_qt_icons(self.is_dark_mode, icon_px=self._calc_icon_px(), logo_px=self._calc_logo_px())
-        if "app_icon" in self._icons:
-            self.setWindowIcon(self._icons["app_icon"])
-
+        self._icons = {}
         self._build_ui()
         self._setup_shortcuts()
         self._apply_theme_and_fonts(save_prefs=False)
+        if "app_icon" in self._icons:
+            self.setWindowIcon(self._icons["app_icon"])
         self._ui_ready = True
+        QTimer.singleShot(120, self._check_portable_mismatch_async)
 
     def _calc_icon_px(self) -> int:
         return max(16, min(28, int(round(self.a11y.ui_font_size * 1.7))))
@@ -1130,7 +1417,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         entry_row = QHBoxLayout()
         entry_row.setSpacing(6)
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("Rutas de documentos/imágenes o carpeta (PDF, JPG, PNG, TIFF...)")
+        self.input_edit.setPlaceholderText("Rutas de documentos, hojas de cálculo, imágenes o carpeta (PDF, XLSX, ODS, CSV, DOCX, ODT, PPTX...)")
         self.input_edit.setAccessibleName("Ruta de los ficheros o carpeta de entrada")
         entry_row.addWidget(self.input_edit, 1)
         self.btn_paste = QPushButton(tr(self.ui_lang, "btn_paste"))
@@ -1145,18 +1432,13 @@ class OpenOCReaderQtWindow(QMainWindow):
         in_lay.addLayout(entry_row)
         main_lay.addWidget(self.input_group)
 
-        try:
-            from .ai.runtime_manager import LlamaRuntimeManager
-            mismatch_msg = LlamaRuntimeManager.get_instance().check_portable_hardware_mismatch()
-            if mismatch_msg:
-                mm = QLabel(mismatch_msg)
-                mm.setProperty("role", "warn")
-                mm.setWordWrap(True)
-                main_lay.addWidget(mm)
-        except Exception:
-            pass
+        self._portable_mismatch_lbl = QLabel("")
+        self._portable_mismatch_lbl.setProperty("role", "warn")
+        self._portable_mismatch_lbl.setWordWrap(True)
+        self._portable_mismatch_lbl.setVisible(False)
+        main_lay.addWidget(self._portable_mismatch_lbl)
 
-        # Pestañas principales (cada pestaña con QScrollArea propio para cero recortes y altura independiente)
+        # Pestañas principales (4 pestañas limpias: Conversión y Herramientas, Traducir, Chat Docs, Anonimizar)
         self.tabs = QTabWidget()
         self.tabs.setUsesScrollButtons(True)
         self.tabs.setMinimumHeight(220)
@@ -1166,27 +1448,25 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         self.tab_convert = self._new_scroll_tab()
         self.tab_translate = self._new_scroll_tab()
-        self.tab_chat = self._new_scroll_tab()
-        self.tab_ai = self._new_scroll_tab()
+        self.tab_chat = QWidget()
+        self.tab_chat.setObjectName("scrollContent")
+        self.tab_chat._inner_layout = QVBoxLayout(self.tab_chat)  # type: ignore[attr-defined]
+        self.tab_chat._inner_layout.setContentsMargins(6, 6, 6, 6)
+        self.tab_chat._inner_layout.setSpacing(6)
+        self.tab_ai = None
         self.tab_anonymize = self._new_scroll_tab()
         self.pdf_tools_disabled = os.environ.get("OPEN_OCREADER_DISABLE_PDF_TOOLS", "").strip().lower() in {"1", "true", "yes"}
-        self.tab_pdf_tools = self._new_scroll_tab() if not self.pdf_tools_disabled else None
+        self.tab_pdf_tools = None
 
         self.tabs.addTab(self.tab_convert, tr(self.ui_lang, "tab_convert"))
         self.tabs.addTab(self.tab_translate, tr(self.ui_lang, "tab_translate"))
         self.tabs.addTab(self.tab_chat, tr(self.ui_lang, "tab_chat"))
-        self.tabs.addTab(self.tab_ai, tr(self.ui_lang, "tab_ai"))
         self.tabs.addTab(self.tab_anonymize, tr(self.ui_lang, "tab_anonymize"))
-        if self.tab_pdf_tools is not None:
-            self.tabs.addTab(self.tab_pdf_tools, tr(self.ui_lang, "tab_pdf_tools"))
 
         self._build_convert_tab()
         self._build_translate_tab()
         self._build_chat_tab()
-        self._build_ai_tab()
         self._build_anonymize_tab()
-        if self.tab_pdf_tools is not None:
-            self._build_pdf_tools_tab()
 
         # Pie permanente
         footer_row = QHBoxLayout()
@@ -1242,20 +1522,69 @@ class OpenOCReaderQtWindow(QMainWindow):
         parent_lay.addWidget(desc_lbl)
         return grp, radios, desc_lbl
 
+    def _check_portable_mismatch_async(self):
+        try:
+            from .ai.runtime_manager import LlamaRuntimeManager
+            mismatch_msg = LlamaRuntimeManager.get_instance().check_portable_hardware_mismatch()
+            if mismatch_msg and hasattr(self, "_portable_mismatch_lbl"):
+                self._portable_mismatch_lbl.setText(mismatch_msg)
+                self._portable_mismatch_lbl.setVisible(True)
+        except Exception:
+            pass
+
     def _build_convert_tab(self):
         lay = self.tab_convert._inner_layout
-        lay.setSpacing(5)
+        lay.setSpacing(6)
+
+        # Cabecera unificada: tipo detectado + selector dinámico de acción
+        action_box = QGroupBox(" 🛠️ Operación según tipo de documento ")
+        ab_lay = QVBoxLayout(action_box)
+        ab_lay.setSpacing(6)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.tools_detected_badge = QLabel("📂 Sin archivo seleccionado")
+        self.tools_detected_badge.setObjectName("toolBadge")
+        top_row.addWidget(self.tools_detected_badge)
+        top_row.addStretch(1)
+        ab_lay.addLayout(top_row)
+
+        combo_row = QHBoxLayout()
+        combo_row.setSpacing(8)
+        combo_row.addWidget(QLabel("Acción a realizar:"))
+        self.tool_action_combo = QComboBox()
+        self.tool_action_combo.setAccessibleName("Acción disponible según el formato del fichero")
+        self.tool_action_combo.currentIndexChanged.connect(self._on_tool_action_changed)
+        combo_row.addWidget(self.tool_action_combo, 1)
+        ab_lay.addLayout(combo_row)
+        lay.addWidget(action_box)
+
+        # Panel dinámico por categoría de operación
+        self.tool_options_stack = QStackedWidget()
+        self._tool_stack_pages: Dict[str, int] = {}
+        lay.addWidget(self.tool_options_stack, 1)
+
+        # --- Página 0: Conversión de formatos ---
+        page_conv = QWidget()
+        pc_lay = QVBoxLayout(page_conv)
+        pc_lay.setContentsMargins(0, 0, 0, 0)
+        pc_lay.setSpacing(6)
 
         self.conv_fmt_grp_box = QGroupBox(tr(self.ui_lang, "format_group"))
         fmt_lay = QVBoxLayout(self.conv_fmt_grp_box)
+        fmt_lay.setSpacing(4)
         self.conv_format_val = "pdf"
-        self.conv_fmt_group, self.conv_fmt_radios, self.conv_fmt_desc_lbl = self._build_radio_format_grid(
-            fmt_lay, "pdf", self._on_conv_format_changed
-        )
+        self.conv_fmt_combo = QComboBox()
+        self.conv_fmt_combo.setAccessibleName("Formato de salida")
+        self.conv_fmt_combo.currentIndexChanged.connect(self._on_conv_combo_changed)
+        fmt_lay.addWidget(self.conv_fmt_combo)
+        self.conv_fmt_desc_lbl = QLabel("")
+        self.conv_fmt_desc_lbl.setProperty("role", "accent_italic")
+        self.conv_fmt_desc_lbl.setWordWrap(True)
+        fmt_lay.addWidget(self.conv_fmt_desc_lbl)
 
-        opts_box = QGroupBox(" Opciones de OCR y optimización PDF ")
-        opts_lay = QVBoxLayout(opts_box)
-
+        self.conv_ocr_opts_box = QGroupBox(" Opciones de OCR y optimización PDF ")
+        opts_lay = QVBoxLayout(self.conv_ocr_opts_box)
         r1_wrap = QWidget()
         r1 = FlowLayout(r1_wrap, h_spacing=14, v_spacing=4)
         self._flow_layouts.append(r1)
@@ -1265,8 +1594,8 @@ class OpenOCReaderQtWindow(QMainWindow):
         r1.addWidget(self.conv_grayscale_chk)
         opts_lay.addWidget(r1_wrap)
 
-        r2_wrap = QWidget()
-        r2 = FlowLayout(r2_wrap, h_spacing=8, v_spacing=4)
+        self.conv_comp_row = QWidget()
+        r2 = FlowLayout(self.conv_comp_row, h_spacing=8, v_spacing=4)
         self._flow_layouts.append(r2)
         r2.addWidget(QLabel("Compresión PDF / PDF-A:"))
         self.conv_comp_combo = QComboBox()
@@ -1276,7 +1605,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         hint = QLabel("(PDF ya buscable: omite OCR automáticamente)")
         hint.setProperty("role", "ok")
         r2.addWidget(hint)
-        opts_lay.addWidget(r2_wrap)
+        opts_lay.addWidget(self.conv_comp_row)
 
         self.conv_out_box = QGroupBox(tr(self.ui_lang, "output_group"))
         out_lay = QHBoxLayout(self.conv_out_box)
@@ -1285,12 +1614,253 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.btn_save_as = QPushButton(tr(self.ui_lang, "btn_save_as"))
         self.btn_save_as.clicked.connect(self._browse_conv_output)
         out_lay.addWidget(self.btn_save_as)
-        self._add_columns(lay, [self.conv_fmt_grp_box], [opts_box, self.conv_out_box])
 
-        self.btn_convert = QPushButton(tr(self.ui_lang, "btn_convert"))
-        self.btn_convert.setObjectName("primaryBtn")
-        self.btn_convert.clicked.connect(self._start_conversion)
-        lay.addWidget(self.btn_convert)
+        self._add_columns(pc_lay, [self.conv_fmt_grp_box], [self.conv_ocr_opts_box, self.conv_out_box])
+        pc_lay.addStretch(1)
+        self._tool_stack_pages["convert"] = self.tool_options_stack.addWidget(page_conv)
+
+        # --- Páginas de Herramientas PDF ---
+        legal_txt = (
+            "⚖️ Aviso legal: utiliza estas herramientas únicamente sobre documentos propios o con autorización legítima "
+            "(no realiza crackeo de claves de apertura; respeta propiedad intelectual, RGPD y autenticidad documental)."
+        )
+
+        page_unlock = QWidget()
+        ul_lay = QVBoxLayout(page_unlock)
+        ul_lay.setContentsMargins(0, 0, 0, 0)
+        u_box = QGroupBox(" 🔓 Desbloquear PDF (quitar contraseña o restricciones de copia/impresión) ")
+        ul = FlowLayout(u_box, margin=8, h_spacing=8, v_spacing=4)
+        self._flow_layouts.append(ul)
+        ul.addWidget(QLabel("Contraseña (opcional si solo tiene restricciones):"))
+        self.pdf_pw_edit = QLineEdit()
+        self.pdf_pw_edit.setEchoMode(QLineEdit.Password)
+        self.pdf_pw_edit.setFixedWidth(220)
+        ul.addWidget(self.pdf_pw_edit)
+        ul_lay.addWidget(u_box)
+        u_leg = QLabel(legal_txt)
+        u_leg.setProperty("role", "warn")
+        u_leg.setWordWrap(True)
+        ul_lay.addWidget(u_leg)
+        ul_lay.addStretch(1)
+        self._tool_stack_pages["pdf_unlock"] = self.tool_options_stack.addWidget(page_unlock)
+
+        page_sig = QWidget()
+        sg_lay = QVBoxLayout(page_sig)
+        sg_lay.setContentsMargins(0, 0, 0, 0)
+        s_box = QGroupBox(" ✍️ Borrar Firmas Digitales y Sellos de Formulario ")
+        sl = QVBoxLayout(s_box)
+        s_info = QLabel("Elimina campos criptográficos (/Sig), bloqueos de edición (DocMDP) y sellos visuales del PDF.")
+        s_info.setProperty("role", "muted")
+        s_info.setWordWrap(True)
+        sl.addWidget(s_info)
+        sg_lay.addWidget(s_box)
+        s_leg = QLabel(legal_txt)
+        s_leg.setProperty("role", "warn")
+        s_leg.setWordWrap(True)
+        sg_lay.addWidget(s_leg)
+        sg_lay.addStretch(1)
+        self._tool_stack_pages["pdf_signatures"] = self.tool_options_stack.addWidget(page_sig)
+
+        page_wm = QWidget()
+        wm_lay = QVBoxLayout(page_wm)
+        wm_lay.setContentsMargins(0, 0, 0, 0)
+        w_box = QGroupBox(" 🧽 Limpiar Marcas de Agua (Vectoriales, Capas OCG y Escaneos) ")
+        wl = QVBoxLayout(w_box)
+        wr1_w = QWidget()
+        wr1 = FlowLayout(wr1_w, h_spacing=8, v_spacing=4)
+        self._flow_layouts.append(wr1)
+        wr1.addWidget(QLabel("Texto de marca a borrar (opcional, ej. BORRADOR):"))
+        self.wm_text_edit = QLineEdit()
+        self.wm_text_edit.setMinimumWidth(240)
+        wr1.addWidget(self.wm_text_edit)
+        wl.addWidget(wr1_w)
+        wr2_w = QWidget()
+        wr2 = FlowLayout(wr2_w, h_spacing=10, v_spacing=4)
+        self._flow_layouts.append(wr2)
+        self.wm_annots_chk = QCheckBox("Eliminar /Watermark y capas OCG")
+        self.wm_annots_chk.setChecked(True)
+        self.wm_scan_chk = QCheckBox("Limpiar marca en escaneos (OpenCV)")
+        wr2.addWidget(self.wm_annots_chk)
+        wr2.addWidget(self.wm_scan_chk)
+        wl.addWidget(wr2_w)
+        wm_lay.addWidget(w_box)
+        w_leg = QLabel(legal_txt)
+        w_leg.setProperty("role", "warn")
+        w_leg.setWordWrap(True)
+        wm_lay.addWidget(w_leg)
+        wm_lay.addStretch(1)
+        self._tool_stack_pages["pdf_watermarks"] = self.tool_options_stack.addWidget(page_wm)
+
+        page_opt = QWidget()
+        op_lay = QVBoxLayout(page_opt)
+        op_lay.setContentsMargins(0, 0, 0, 0)
+        o_box = QGroupBox(" 🗜️ Comprimir PDF, Escala de Grises y PDF/A-2b ")
+        ol = FlowLayout(o_box, margin=8, h_spacing=10, v_spacing=4)
+        self._flow_layouts.append(ol)
+        ol.addWidget(QLabel("Compresión:"))
+        self.pdf_opt_comp_combo = QComboBox()
+        for lbl, _c in COMPRESSION_LABELS:
+            self.pdf_opt_comp_combo.addItem(lbl)
+        self.pdf_opt_comp_combo.setCurrentIndex(1)
+        ol.addWidget(self.pdf_opt_comp_combo)
+        self.pdf_opt_gray_chk = QCheckBox("Escala de grises")
+        self.pdf_opt_pdfa_chk = QCheckBox("Estándar PDF/A-2b")
+        ol.addWidget(self.pdf_opt_gray_chk)
+        ol.addWidget(self.pdf_opt_pdfa_chk)
+        op_lay.addWidget(o_box)
+        op_lay.addStretch(1)
+        self._tool_stack_pages["pdf_optimize"] = self.tool_options_stack.addWidget(page_opt)
+
+        # --- Página: Visión / IA y Extracción ---
+        page_ai = QWidget()
+        ai_lay = QVBoxLayout(page_ai)
+        ai_lay.setContentsMargins(0, 0, 0, 0)
+        ai_lay.setSpacing(5)
+
+        tier = self.ai_tier
+        self.ai_hw_info_lbl = QLabel(
+            f"💻 Perfil {tier.tier_name.upper()} ({self.hw.ram_total_gb:.1f} GB RAM | {self.hw.backend.upper()}) → "
+            f"{tier.vlm_label}"
+        )
+        self.ai_hw_info_lbl.setProperty("role", "accent")
+        self.ai_hw_info_lbl.setWordWrap(True)
+        ai_lay.addWidget(self.ai_hw_info_lbl)
+
+        self.ai_visual_opts_w = QWidget()
+        opts_flow = FlowLayout(self.ai_visual_opts_w, h_spacing=14, v_spacing=4)
+        self._flow_layouts.append(opts_flow)
+        self.ai_hw_chk = QCheckBox(tr(self.ui_lang, "chk_handwriting"))
+        self.ai_force_ocr_chk = QCheckBox("Forzar OCR (ignorar texto embebido)")
+        opts_flow.addWidget(self.ai_hw_chk)
+        opts_flow.addWidget(self.ai_force_ocr_chk)
+        ai_lay.addWidget(self.ai_visual_opts_w)
+
+        self.ai_trans_row = QWidget()
+        tr_l = QHBoxLayout(self.ai_trans_row)
+        tr_l.setContentsMargins(0, 0, 0, 0)
+        tr_l.setSpacing(8)
+        tr_l.addWidget(QLabel("🌐 Traducir resultado a:"))
+        self.ai_trans_lang_combo = QComboBox()
+        self.ai_trans_lang_combo.addItems(TRANSLATION_TARGET_LANGUAGES)
+        tr_l.addWidget(self.ai_trans_lang_combo)
+        tr_l.addStretch(1)
+        ai_lay.addWidget(self.ai_trans_row)
+
+        self.ai_ask_row = QWidget()
+        ask_l = QHBoxLayout(self.ai_ask_row)
+        ask_l.setContentsMargins(0, 0, 0, 0)
+        ask_l.setSpacing(8)
+        self.ai_lbl_question = QLabel(tr(self.ui_lang, "lbl_question"))
+        ask_l.addWidget(self.ai_lbl_question)
+        self.ai_question_edit = QLineEdit()
+        self.ai_question_edit.setPlaceholderText("Haz una pregunta directa sobre el documento seleccionado...")
+        self.ai_question_edit.returnPressed.connect(self._run_unified_tool)
+        ask_l.addWidget(self.ai_question_edit, 1)
+        ai_lay.addWidget(self.ai_ask_row)
+
+        self.ai_output_edit = QTextEdit()
+        self.ai_output_edit.setMinimumHeight(130)
+        self.ai_output_edit.setAccessibleName("Resultado de extracción o análisis IA")
+        self.ai_output_edit.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.ai_output_edit.customContextMenuRequested.connect(self._show_ai_context_menu)
+        ai_lay.addWidget(self.ai_output_edit, 1)
+
+        bot_w = QWidget()
+        bot_flow = FlowLayout(bot_w, h_spacing=6, v_spacing=4)
+        self._flow_layouts.append(bot_flow)
+        btn_cp = QPushButton("📋 Copiar texto")
+        btn_cp.clicked.connect(self._copy_ai_output)
+        btn_sv = QPushButton("💾 Guardar .txt")
+        btn_sv.clicked.connect(self._save_ai_output)
+        btn_rd = QPushButton("🔊 Leer en voz alta")
+        btn_rd.clicked.connect(self._speak_active_output)
+        btn_st = QPushButton("⏹️ Callar")
+        btn_st.clicked.connect(self._stop_tts)
+        self.ai_export_combo = QComboBox()
+        for lbl, _c in EXPORT_CONV_FORMATS:
+            self.ai_export_combo.addItem(lbl)
+        btn_exp = QPushButton("📥 Exportar informe...")
+        btn_exp.clicked.connect(self._export_ai_output_with_refs)
+        for w in (btn_cp, btn_sv, btn_rd, btn_st, QLabel("Exportar consulta + citas:"), self.ai_export_combo, btn_exp):
+            bot_flow.addWidget(w)
+        ai_lay.addWidget(bot_w)
+        self._tool_stack_pages["ai_vision"] = self.tool_options_stack.addWidget(page_ai)
+
+        # --- Página: Detector de Generación por IA (Opción D) ---
+        page_det = QWidget()
+        det_lay = QVBoxLayout(page_det)
+        det_lay.setContentsMargins(0, 0, 0, 0)
+        det_lay.setSpacing(6)
+
+        det_opts_box = QGroupBox(" 🕵️ Motor de Detección IA (Opción D: Híbrido + ONNX opcional) ")
+        det_ol = QVBoxLayout(det_opts_box)
+        det_ol.setSpacing(4)
+
+        det_r1_w = QWidget()
+        det_r1 = FlowLayout(det_r1_w, h_spacing=12, v_spacing=4)
+        self._flow_layouts.append(det_r1)
+        self.detect_use_llm_chk = QCheckBox("🧠 Usar motor local Qwen3-VL (Perplejidad / Visión — Opción B)")
+        self.detect_use_llm_chk.setChecked(self.ai_tier.vlm_enabled and self._is_vlm_models_present_fast())
+        self.detect_use_llm_chk.setEnabled(self.ai_tier.vlm_enabled)
+        self.detect_use_onnx_chk = QCheckBox("⚡ Sumar clasificador ONNX local (Opción D)")
+        self.btn_detect_dl_onnx = QPushButton("⬇️ Configurar / Descargar ONNX (~200 MB)")
+        self.btn_detect_dl_onnx.clicked.connect(self._open_onnx_download_dialog)
+        self.detect_onnx_status_lbl = QLabel("")
+        self.detect_onnx_status_lbl.setProperty("role", "muted")
+        for w in (self.detect_use_llm_chk, self.detect_use_onnx_chk, self.btn_detect_dl_onnx, self.detect_onnx_status_lbl):
+            det_r1.addWidget(w)
+        det_ol.addWidget(det_r1_w)
+
+        det_r2_w = QWidget()
+        det_r2 = FlowLayout(det_r2_w, h_spacing=8, v_spacing=4)
+        self._flow_layouts.append(det_r2)
+        det_r2.addWidget(QLabel("Mostrar bloques:"))
+        self.detect_filter_combo = QComboBox()
+        self.detect_filter_combo.addItem("Todos los bloques", "all")
+        self.detect_filter_combo.addItem("Solo sospechosos (🔴 / 🟡)", "suspicious")
+        self.detect_filter_combo.addItem("Solo alta sospecha (🔴)", "high")
+        self.detect_filter_combo.currentIndexChanged.connect(self._rerender_detect_report)
+        det_r2.addWidget(self.detect_filter_combo)
+        det_ol.addWidget(det_r2_w)
+        det_lay.addWidget(det_opts_box)
+
+        self.detect_output_browser = QTextBrowser()
+        self.detect_output_browser.setMinimumHeight(180)
+        self.detect_output_browser.setOpenExternalLinks(False)
+        self.detect_output_browser.setAccessibleName("Informe de detección de contenido generado por IA")
+        det_lay.addWidget(self.detect_output_browser, 1)
+
+        det_bot_w = QWidget()
+        det_bot_flow = FlowLayout(det_bot_w, h_spacing=6, v_spacing=4)
+        self._flow_layouts.append(det_bot_flow)
+        btn_det_cp = QPushButton("📋 Copiar resumen")
+        btn_det_cp.clicked.connect(self._copy_detect_summary)
+        self.detect_export_combo = QComboBox()
+        for lbl, code in (
+            ("HTML (.html)", "html"),
+            ("PDF (.pdf)", "pdf"),
+            ("Word (.docx)", "docx"),
+            ("JSON (.json)", "json"),
+        ):
+            self.detect_export_combo.addItem(lbl, code)
+        btn_det_exp = QPushButton("📥 Exportar informe...")
+        btn_det_exp.clicked.connect(self._export_detect_report)
+        btn_det_rd = QPushButton("🔊 Leer resumen")
+        btn_det_rd.clicked.connect(self._speak_active_output)
+        btn_det_st = QPushButton("⏹️ Callar")
+        btn_det_st.clicked.connect(self._stop_tts)
+        for w in (btn_det_cp, QLabel("Exportar:"), self.detect_export_combo, btn_det_exp, btn_det_rd, btn_det_st):
+            det_bot_flow.addWidget(w)
+        det_lay.addWidget(det_bot_w)
+        self._tool_stack_pages["ai_detect"] = self.tool_options_stack.addWidget(page_det)
+        self._refresh_onnx_detector_ui()
+
+        # Botón principal, progreso y estado compartido
+        self.btn_tool_run = QPushButton(tr(self.ui_lang, "btn_convert"))
+        self.btn_tool_run.setObjectName("primaryBtn")
+        self.btn_tool_run.clicked.connect(self._run_unified_tool)
+        self.btn_convert = self.btn_tool_run
+        lay.addWidget(self.btn_tool_run)
 
         self.conv_progress = QProgressBar()
         self.conv_progress.setRange(0, 100)
@@ -1302,8 +1872,8 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.conv_status_lbl.setWordWrap(True)
         lay.addWidget(self.conv_status_lbl)
 
-        post_wrap = QWidget()
-        post_flow = FlowLayout(post_wrap, h_spacing=8, v_spacing=4)
+        self.post_file_wrap = QWidget()
+        post_flow = FlowLayout(self.post_file_wrap, h_spacing=8, v_spacing=4)
         self._flow_layouts.append(post_flow)
         self.btn_open_file = QPushButton(tr(self.ui_lang, "btn_open_file"))
         self.btn_open_file.setEnabled(False)
@@ -1315,9 +1885,9 @@ class OpenOCReaderQtWindow(QMainWindow):
         )
         post_flow.addWidget(self.btn_open_file)
         post_flow.addWidget(self.btn_open_folder)
-        lay.addWidget(post_wrap)
-        lay.addStretch(1)
-        self._on_conv_format_changed("pdf")
+        lay.addWidget(self.post_file_wrap)
+
+        self._refresh_available_tools_for_inputs()
 
     def _render_hardware_locked(self, parent_tab: QWidget, section_title: str, features: List[str]):
         lay = parent_tab._inner_layout
@@ -1455,7 +2025,7 @@ class OpenOCReaderQtWindow(QMainWindow):
                 self.tab_chat,
                 "Chat Multi-Documento con Citas",
                 [
-                    "Cargar múltiples PDFs e imágenes en una misma sesión.",
+                    "Cargar múltiples PDFs, hojas de cálculo, ofimática e imágenes en una misma sesión.",
                     "Búsqueda híbrida semántica (BGE-M3 + BM25 + Árbol AST) sin límite de páginas.",
                     "Respuestas justificadas con citas exactas y extracto literal.",
                 ],
@@ -1463,47 +2033,58 @@ class OpenOCReaderQtWindow(QMainWindow):
             return
 
         lay = self.tab_chat._inner_layout
-        lay.setSpacing(5)
+        lay.setSpacing(6)
         tier = self.ai_tier
-        hw_l = QLabel(
-            f"💻 Perfil {tier.tier_name.upper()} ({self.hw.ram_total_gb:.1f} GB RAM) → "
-            f"{tier.vlm_label} + {tier.embed_label} | Hasta {tier.max_chat_docs} documentos (sin límite de páginas vía AST)"
-        )
-        hw_l.setProperty("role", "accent")
-        hw_l.setWordWrap(True)
-        lay.addWidget(hw_l)
 
-        docs_box = QGroupBox(" 📚 Documentos y Proyectos de Chat ")
-        dl = QVBoxLayout(docs_box)
-        dl.setSpacing(4)
+        self.chat_splitter = QSplitter(Qt.Horizontal)
+        self.chat_splitter.setChildrenCollapsible(False)
+        lay.addWidget(self.chat_splitter, 1)
 
-        top_row = QHBoxLayout()
-        self.chat_docs_list = QListWidget()
-        self.chat_docs_list.setSelectionMode(QListWidget.ExtendedSelection)
-        self.chat_docs_list.setMaximumHeight(82)
-        top_row.addWidget(self.chat_docs_list, 1)
+        # --- Panel izquierdo / superior: Documentos con drag & drop y selector por checkbox ---
+        docs_panel = QGroupBox(" 📚 Documentos del Chat (marca los que quieras consultar) ")
+        dl = QVBoxLayout(docs_panel)
+        dl.setSpacing(5)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(6)
+        self.chat_count_lbl = QLabel("0/0 activos")
+        self.chat_count_lbl.setProperty("role", "ok")
+        hdr_row.addWidget(self.chat_count_lbl, 1)
+        btn_sel_all = QPushButton("☑ Todos")
+        btn_sel_all.setToolTip("Marcar todos los documentos para las consultas")
+        btn_sel_all.clicked.connect(lambda: self._chat_select_all(True))
+        btn_sel_none = QPushButton("☐ Ninguno")
+        btn_sel_none.setToolTip("Desmarcar todos los documentos")
+        btn_sel_none.clicked.connect(lambda: self._chat_select_all(False))
+        hdr_row.addWidget(btn_sel_all)
+        hdr_row.addWidget(btn_sel_none)
+        dl.addLayout(hdr_row)
+
+        self.chat_docs_list = _ChatDocsListWidget()
+        self.chat_docs_list.setMinimumHeight(110)
+        self.chat_docs_list.files_dropped.connect(self._chat_handle_dropped_paths)
+        self.chat_docs_list.empty_double_clicked.connect(self._chat_add_files)
+        self.chat_docs_list.itemChanged.connect(self._on_chat_doc_check_changed)
+        dl.addWidget(self.chat_docs_list, 1)
 
         btn_grid = QGridLayout()
         btn_grid.setSpacing(4)
-        self.btn_chat_add = QPushButton("➕ Añadir archivos...")
+        self.btn_chat_add = QPushButton("➕ Archivos...")
         self.btn_chat_add.clicked.connect(self._chat_add_files)
-        btn_chat_folder = QPushButton("📁 Añadir carpeta...")
+        btn_chat_folder = QPushButton("📁 Carpeta...")
         btn_chat_folder.clicked.connect(self._chat_add_folder)
-        btn_chat_top = QPushButton("📥 Selección superior")
-        btn_chat_top.clicked.connect(self._chat_add_current)
-        btn_save_p = QPushButton("💾 Guardar proyecto")
-        btn_save_p.clicked.connect(self._chat_save_project)
-        btn_load_p = QPushButton("📂 Cargar proyecto")
-        btn_load_p.clicked.connect(self._chat_load_project)
         btn_rem = QPushButton("🗑️ Quitar")
         btn_rem.clicked.connect(self._chat_remove_selected)
-        btn_clr = QPushButton("🧹 Nueva sesión")
+        btn_clr = QPushButton("🧹 Limpiar")
         btn_clr.clicked.connect(lambda: self._chat_clear(confirm=True))
+        btn_save_p = QPushButton("💾 Guardar")
+        btn_save_p.clicked.connect(self._chat_save_project)
+        btn_load_p = QPushButton("📂 Cargar")
+        btn_load_p.clicked.connect(self._chat_load_project)
 
-        self._chat_btn_grid = (btn_grid, [self.btn_chat_add, btn_chat_folder, btn_chat_top, btn_save_p, btn_load_p, btn_rem, btn_clr])
+        self._chat_btn_grid = (btn_grid, [self.btn_chat_add, btn_chat_folder, btn_rem, btn_clr, btn_save_p, btn_load_p])
         self._reflow_chat_buttons()
-        top_row.addLayout(btn_grid)
-        dl.addLayout(top_row)
+        dl.addLayout(btn_grid)
 
         self.chat_progress = QProgressBar()
         self.chat_progress.setRange(0, 100)
@@ -1511,172 +2092,91 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.chat_progress.setTextVisible(False)
         dl.addWidget(self.chat_progress)
 
-        st_row = QHBoxLayout()
-        self.chat_status_lbl = QLabel("Añade uno o varios documentos (PDF o imágenes) y haz preguntas con citas.")
-        self.chat_status_lbl.setProperty("role", "accent")
+        self.chat_status_lbl = QLabel(
+            f"Perfil {tier.tier_name.upper()} ({tier.vlm_label}). Arrastra PDFs, Excel, Calc, Word o imágenes."
+        )
+        self.chat_status_lbl.setProperty("role", "muted")
         self.chat_status_lbl.setWordWrap(True)
-        self.chat_count_lbl = QLabel("")
-        self.chat_count_lbl.setProperty("role", "ok")
-        st_row.addWidget(self.chat_status_lbl, 1)
-        st_row.addWidget(self.chat_count_lbl)
-        dl.addLayout(st_row)
-        lay.addWidget(docs_box)
+        dl.addWidget(self.chat_status_lbl)
 
-        self.chat_history_edit = QTextEdit()
-        self.chat_history_edit.setReadOnly(True)
-        self.chat_history_edit.setMinimumHeight(60)
+        # --- Panel derecho / inferior: Conversación y Compositor ---
+        conv_panel = QWidget()
+        cl = QVBoxLayout(conv_panel)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(6)
+
+        self.chat_history_edit = QTextBrowser()
+        self.chat_history_edit.setObjectName("chatHistory")
+        self.chat_history_edit.setOpenExternalLinks(False)
+        self.chat_history_edit.setMinimumHeight(140)
         self.chat_history_edit.setAccessibleName("Historial de conversación multi-documento")
-        lay.addWidget(self.chat_history_edit, 1)
+        cl.addWidget(self.chat_history_edit, 1)
 
-        ask_box = QGroupBox(" 💬 Preguntar a los documentos cargados ")
-        al = QVBoxLayout(ask_box)
-        ask_row = QHBoxLayout()
-        self.chat_question_edit = QLineEdit()
-        self.chat_question_edit.setPlaceholderText("Escribe tu pregunta sobre los documentos cargados...")
-        self.chat_question_edit.returnPressed.connect(self._chat_send)
-        ask_row.addWidget(self.chat_question_edit, 1)
-        self.btn_chat_send = QPushButton("💬 Enviar pregunta")
-        self.btn_chat_send.setObjectName("primaryBtn")
-        self.btn_chat_send.clicked.connect(self._chat_send)
-        ask_row.addWidget(self.btn_chat_send)
-        al.addLayout(ask_row)
+        chips_w = QWidget()
+        chips_flow = FlowLayout(chips_w, h_spacing=6, v_spacing=4)
+        self._flow_layouts.append(chips_flow)
+        for chip_lbl, chip_prompt in (
+            ("📝 Resumir puntos clave", "Resume los puntos principales de los documentos marcados."),
+            ("📊 Extraer datos y cifras", "Extrae en una tabla las cifras, fechas y datos más relevantes."),
+            ("🔍 Comparar marcados", "Compara las diferencias y coincidencias entre los documentos marcados."),
+        ):
+            cb_btn = QPushButton(chip_lbl)
+            cb_btn.setObjectName("chatChipBtn")
+            cb_btn.clicked.connect(lambda _c=False, p=chip_prompt: self._chat_fill_and_send(p))
+            chips_flow.addWidget(cb_btn)
+        cl.addWidget(chips_w)
 
-        exp_w = QWidget()
-        exp_flow = FlowLayout(exp_w, h_spacing=6, v_spacing=4)
-        self._flow_layouts.append(exp_flow)
-        exp_flow.addWidget(QLabel("Exportar chat (citas literales):"))
+        composer = QFrame()
+        composer.setObjectName("chatComposer")
+        comp_lay = QVBoxLayout(composer)
+        comp_lay.setContentsMargins(8, 6, 8, 6)
+        comp_lay.setSpacing(6)
+
+        self.chat_question_edit = _ChatInputEdit()
+        self.chat_question_edit.send_requested.connect(self._chat_send)
+        comp_lay.addWidget(self.chat_question_edit)
+
+        bar_row = QWidget()
+        bar_flow = FlowLayout(bar_row, h_spacing=6, v_spacing=4)
+        self._flow_layouts.append(bar_flow)
+
+        self.chat_scope_lbl = QLabel("🎯 Sin documentos marcados")
+        self.chat_scope_lbl.setObjectName("chatScopePill")
+        bar_flow.addWidget(self.chat_scope_lbl)
+
         self.chat_export_combo = QComboBox()
         for lbl, _c in EXPORT_CONV_FORMATS:
             self.chat_export_combo.addItem(lbl)
-        exp_flow.addWidget(self.chat_export_combo)
-        btn_exp = QPushButton("📥 Exportar chat + citas")
+        bar_flow.addWidget(self.chat_export_combo)
+
+        btn_exp = QPushButton("📥 Exportar")
+        btn_exp.setToolTip("Exportar conversación con citas literales")
         btn_exp.clicked.connect(self._chat_export_conversation)
-        exp_flow.addWidget(btn_exp)
-        btn_read = QPushButton("🔊 Leer respuesta")
+        bar_flow.addWidget(btn_exp)
+
+        btn_read = QPushButton("🔊 Leer")
         btn_read.clicked.connect(self._speak_active_output)
-        exp_flow.addWidget(btn_read)
-        btn_stop = QPushButton("⏹️ Callar")
+        bar_flow.addWidget(btn_read)
+
+        btn_stop = QPushButton("⏹️")
+        btn_stop.setToolTip("Detener voz")
         btn_stop.clicked.connect(self._stop_tts)
-        exp_flow.addWidget(btn_stop)
-        al.addWidget(exp_w)
-        lay.addWidget(ask_box)
+        bar_flow.addWidget(btn_stop)
 
-    def _build_ai_tab(self):
-        self.ai_buttons: List[QPushButton] = []
-        if not self.ai_tier.vlm_enabled:
-            self._render_hardware_locked(
-                self.tab_ai,
-                "IA Local y Manuscritos",
-                [
-                    "Lectura de letra manuscrita mediante visión multimodal (Qwen3-VL).",
-                    "Resúmenes ejecutivos y Lectura Fácil (Norma UNE 153101 EX).",
-                    "Traducción contextual y consultas con citas literales.",
-                ],
-            )
-            return
+        self.btn_chat_send = QPushButton("➤ Enviar")
+        self.btn_chat_send.setObjectName("primaryBtn")
+        self.btn_chat_send.clicked.connect(self._chat_send)
+        bar_flow.addWidget(self.btn_chat_send)
 
-        lay = self.tab_ai._inner_layout
-        lay.setSpacing(5)
-        tier = self.ai_tier
-        hw_l = QLabel(
-            f"💻 Hardware: {self.hw.ram_total_gb:.1f} GB RAM | {self.hw.backend.upper()} | "
-            f"Perfil {tier.tier_name.upper()} → {tier.vlm_label} + {tier.embed_label} (ctx={tier.recommended_n_ctx})"
-        )
-        hw_l.setProperty("role", "accent")
-        hw_l.setWordWrap(True)
-        lay.addWidget(hw_l)
+        comp_lay.addWidget(bar_row)
+        cl.addWidget(composer)
 
-        opts_w = QWidget()
-        opts_flow = FlowLayout(opts_w, h_spacing=14, v_spacing=4)
-        self._flow_layouts.append(opts_flow)
-        self.ai_hw_chk = QCheckBox(tr(self.ui_lang, "chk_handwriting"))
-        self.ai_force_ocr_chk = QCheckBox("Forzar OCR (ignorar texto embebido)")
-        opts_flow.addWidget(self.ai_hw_chk)
-        opts_flow.addWidget(self.ai_force_ocr_chk)
-        lay.addWidget(opts_w)
-
-        self.ai_actions_box = QGroupBox(tr(self.ui_lang, "ai_actions_group"))
-        aal = QVBoxLayout(self.ai_actions_box)
-
-        btn_w = QWidget()
-        btn_flow = FlowLayout(btn_w, h_spacing=6, v_spacing=4)
-        self._flow_layouts.append(btn_flow)
-        self.btn_ai_transcribe = QPushButton(tr(self.ui_lang, "btn_transcribe"))
-        self.btn_ai_transcribe.clicked.connect(lambda: self._run_ai_action("transcribe"))
-        self.btn_ai_summarize = QPushButton(tr(self.ui_lang, "btn_summarize"))
-        self.btn_ai_summarize.clicked.connect(lambda: self._run_ai_action("summarize"))
-        self.btn_ai_easy_read = QPushButton(strip_leading_emoji(tr(self.ui_lang, "btn_easy_read")).strip())
-        self.btn_ai_easy_read.setAccessibleName("Adaptar documento a Lectura Fácil UNE 153101 EX")
-        self.btn_ai_easy_read.clicked.connect(lambda: self._run_ai_action("easy_read"))
-        self.btn_ai_translate = QPushButton(tr(self.ui_lang, "btn_translate"))
-        self.btn_ai_translate.clicked.connect(lambda: self._run_ai_action("translate"))
-        self.ai_trans_lang_combo = QComboBox()
-        self.ai_trans_lang_combo.addItems(TRANSLATION_TARGET_LANGUAGES)
-
-        for w in (
-            self.btn_ai_transcribe,
-            self.btn_ai_summarize,
-            self.btn_ai_easy_read,
-            self.btn_ai_translate,
-            self.ai_trans_lang_combo,
-        ):
-            btn_flow.addWidget(w)
-        aal.addWidget(btn_w)
-
-        ask_row = QHBoxLayout()
-        self.ai_lbl_question = QLabel(tr(self.ui_lang, "lbl_question"))
-        ask_row.addWidget(self.ai_lbl_question)
-        self.ai_question_edit = QLineEdit()
-        self.ai_question_edit.setPlaceholderText("Haz una pregunta directa sobre este documento...")
-        self.ai_question_edit.returnPressed.connect(lambda: self._run_ai_action("ask"))
-        ask_row.addWidget(self.ai_question_edit, 1)
-        self.btn_ai_ask = QPushButton(tr(self.ui_lang, "btn_ask"))
-        self.btn_ai_ask.setObjectName("primaryBtn")
-        self.btn_ai_ask.clicked.connect(lambda: self._run_ai_action("ask"))
-        ask_row.addWidget(self.btn_ai_ask)
-        aal.addLayout(ask_row)
-        lay.addWidget(self.ai_actions_box)
-
-        self.ai_buttons.extend(
-            [self.btn_ai_transcribe, self.btn_ai_summarize, self.btn_ai_easy_read, self.btn_ai_translate, self.btn_ai_ask]
-        )
-
-        self.ai_progress = QProgressBar()
-        self.ai_progress.setRange(0, 100)
-        self.ai_progress.setValue(0)
-        self.ai_progress.setTextVisible(False)
-        lay.addWidget(self.ai_progress)
-
-        self.ai_status_lbl = QLabel(tr(self.ui_lang, "ai_status_ready"))
-        self.ai_status_lbl.setWordWrap(True)
-        lay.addWidget(self.ai_status_lbl)
-
-        self.ai_output_edit = QTextEdit()
-        self.ai_output_edit.setMinimumHeight(105)
-        self.ai_output_edit.setAccessibleName("Resultado del análisis de IA")
-        self.ai_output_edit.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.ai_output_edit.customContextMenuRequested.connect(self._show_ai_context_menu)
-        lay.addWidget(self.ai_output_edit, 1)
-
-        bot_w = QWidget()
-        bot_flow = FlowLayout(bot_w, h_spacing=6, v_spacing=4)
-        self._flow_layouts.append(bot_flow)
-        btn_cp = QPushButton("📋 Copiar texto")
-        btn_cp.clicked.connect(self._copy_ai_output)
-        btn_sv = QPushButton("💾 Guardar .txt")
-        btn_sv.clicked.connect(self._save_ai_output)
-        btn_rd = QPushButton("🔊 Leer en voz alta")
-        btn_rd.clicked.connect(self._speak_active_output)
-        btn_st = QPushButton("⏹️ Callar")
-        btn_st.clicked.connect(self._stop_tts)
-        self.ai_export_combo = QComboBox()
-        for lbl, _c in EXPORT_CONV_FORMATS:
-            self.ai_export_combo.addItem(lbl)
-        btn_exp = QPushButton("📥 Exportar informe...")
-        btn_exp.clicked.connect(self._export_ai_output_with_refs)
-        for w in (btn_cp, btn_sv, btn_rd, btn_st, QLabel("Exportar consulta + citas:"), self.ai_export_combo, btn_exp):
-            bot_flow.addWidget(w)
-        lay.addWidget(bot_w)
+        self.chat_splitter.addWidget(docs_panel)
+        self.chat_splitter.addWidget(conv_panel)
+        self.chat_splitter.setStretchFactor(0, 1)
+        self.chat_splitter.setStretchFactor(1, 3)
+        self.chat_splitter.setSizes([310, 720])
+        self._rerender_chat_history()
 
     def _build_anonymize_tab(self):
         lay = self.tab_anonymize._inner_layout
@@ -1760,115 +2260,6 @@ class OpenOCReaderQtWindow(QMainWindow):
             bot_flow.addWidget(w)
         lay.addWidget(bot_w)
 
-    def _build_pdf_tools_tab(self):
-        self.pdf_tool_buttons: List[QPushButton] = []
-        lay = self.tab_pdf_tools._inner_layout
-        lay.setSpacing(5)
-
-        legal_l = QLabel(
-            "⚖️ Aviso legal: utiliza estas herramientas únicamente sobre documentos propios o con autorización legítima "
-            "(no realiza crackeo de claves de apertura; respeta propiedad intelectual, RGPD y autenticidad documental)."
-        )
-        legal_l.setProperty("role", "warn")
-        legal_l.setWordWrap(True)
-        lay.addWidget(legal_l)
-
-        u_box = QGroupBox(" 🔓 Desbloquear PDF (quitar contraseña o restricciones de copia/impresión) ")
-        ul = FlowLayout(u_box, margin=8, h_spacing=8, v_spacing=4)
-        self._flow_layouts.append(ul)
-        ul.addWidget(QLabel("Contraseña (opcional si solo tiene restricciones):"))
-        self.pdf_pw_edit = QLineEdit()
-        self.pdf_pw_edit.setEchoMode(QLineEdit.Password)
-        self.pdf_pw_edit.setFixedWidth(190)
-        ul.addWidget(self.pdf_pw_edit)
-        btn_unlock = QPushButton("🔓 Desbloquear PDF")
-        btn_unlock.clicked.connect(lambda: self._run_pdf_tool("unlock"))
-        ul.addWidget(btn_unlock)
-        self.pdf_tool_buttons.append(btn_unlock)
-
-        s_box = QGroupBox(" ✍️ Borrar Firmas Digitales y Sellos de Formulario ")
-        sl = FlowLayout(s_box, margin=8, h_spacing=10, v_spacing=4)
-        self._flow_layouts.append(sl)
-        s_info = QLabel("Elimina campos criptográficos (/Sig), bloqueos de edición (DocMDP) y sellos visuales.")
-        s_info.setProperty("role", "muted")
-        sl.addWidget(s_info)
-        btn_sig = QPushButton("🗑️ Borrar firmas del PDF")
-        btn_sig.clicked.connect(lambda: self._run_pdf_tool("signatures"))
-        sl.addWidget(btn_sig)
-        self.pdf_tool_buttons.append(btn_sig)
-
-        w_box = QGroupBox(" 🧽 Limpiar Marcas de Agua (Vectoriales, Capas OCG y Escaneos) ")
-        wl = QVBoxLayout(w_box)
-        wr1_w = QWidget()
-        wr1 = FlowLayout(wr1_w, h_spacing=8, v_spacing=4)
-        self._flow_layouts.append(wr1)
-        wr1.addWidget(QLabel("Texto de marca a borrar (opcional, ej. BORRADOR):"))
-        self.wm_text_edit = QLineEdit()
-        self.wm_text_edit.setMinimumWidth(220)
-        wr1.addWidget(self.wm_text_edit)
-        wl.addWidget(wr1_w)
-
-        wr2_w = QWidget()
-        wr2 = FlowLayout(wr2_w, h_spacing=10, v_spacing=4)
-        self._flow_layouts.append(wr2)
-        self.wm_annots_chk = QCheckBox("Eliminar /Watermark y capas OCG")
-        self.wm_annots_chk.setChecked(True)
-        self.wm_scan_chk = QCheckBox("Limpiar marca en escaneos (OpenCV)")
-        btn_wm = QPushButton("🧽 Limpiar marcas de agua")
-        btn_wm.clicked.connect(lambda: self._run_pdf_tool("watermarks"))
-        wr2.addWidget(self.wm_annots_chk)
-        wr2.addWidget(self.wm_scan_chk)
-        wr2.addWidget(btn_wm)
-        wl.addWidget(wr2_w)
-        self.pdf_tool_buttons.append(btn_wm)
-
-        o_box = QGroupBox(" 🗜️ Comprimir PDF, Escala de Grises y PDF/A-2b ")
-        ol = FlowLayout(o_box, margin=8, h_spacing=8, v_spacing=4)
-        self._flow_layouts.append(ol)
-        ol.addWidget(QLabel("Compresión:"))
-        self.pdf_opt_comp_combo = QComboBox()
-        for lbl, _c in COMPRESSION_LABELS:
-            self.pdf_opt_comp_combo.addItem(lbl)
-        self.pdf_opt_comp_combo.setCurrentIndex(1)
-        ol.addWidget(self.pdf_opt_comp_combo)
-        self.pdf_opt_gray_chk = QCheckBox("Escala de grises")
-        self.pdf_opt_pdfa_chk = QCheckBox("Estándar PDF/A-2b")
-        btn_opt = QPushButton("🗜️ Optimizar PDF")
-        btn_opt.clicked.connect(lambda: self._run_pdf_tool("optimize"))
-        ol.addWidget(self.pdf_opt_gray_chk)
-        ol.addWidget(self.pdf_opt_pdfa_chk)
-        ol.addWidget(btn_opt)
-        self.pdf_tool_buttons.append(btn_opt)
-        self._add_columns(lay, [u_box, s_box], [w_box, o_box])
-
-        self.pdf_tools_progress = QProgressBar()
-        self.pdf_tools_progress.setRange(0, 100)
-        self.pdf_tools_progress.setValue(0)
-        self.pdf_tools_progress.setTextVisible(False)
-        lay.addWidget(self.pdf_tools_progress)
-
-        self.pdf_tools_status_lbl = QLabel("Selecciona un PDF arriba y elige una herramienta.")
-        self.pdf_tools_status_lbl.setWordWrap(True)
-        lay.addWidget(self.pdf_tools_status_lbl)
-
-        pp_w = QWidget()
-        pp_f = FlowLayout(pp_w, h_spacing=8, v_spacing=4)
-        self._flow_layouts.append(pp_f)
-        self.btn_pdf_open_file = QPushButton("📄 Abrir PDF resultante")
-        self.btn_pdf_open_file.setEnabled(False)
-        self.btn_pdf_open_file.clicked.connect(
-            lambda: self.last_pdf_tool_file and open_path_crossplatform(self.last_pdf_tool_file)
-        )
-        self.btn_pdf_open_folder = QPushButton("📁 Abrir carpeta")
-        self.btn_pdf_open_folder.setEnabled(False)
-        self.btn_pdf_open_folder.clicked.connect(
-            lambda: self.last_pdf_tool_file and open_path_crossplatform(str(Path(self.last_pdf_tool_file).parent))
-        )
-        pp_f.addWidget(self.btn_pdf_open_file)
-        pp_f.addWidget(self.btn_pdf_open_folder)
-        lay.addWidget(pp_w)
-        lay.addStretch(1)
-
     # ---------------- DISEÑO ELÁSTICO, ZOOM Y TEMAS ----------------
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1937,15 +2328,18 @@ class OpenOCReaderQtWindow(QMainWindow):
                 (self.tab_convert, f"tab_convert{suffix}"),
                 (self.tab_translate, f"tab_translate{suffix}"),
                 (self.tab_chat, f"tab_chat{suffix}"),
-                (self.tab_ai, f"tab_ai{suffix}"),
                 (self.tab_anonymize, f"tab_anonymize{suffix}"),
-                (self.tab_pdf_tools, f"tab_pdf_tools{suffix}"),
             ]
             for tab_w, key in tab_pairs:
                 if tab_w is not None:
                     idx = self.tabs.indexOf(tab_w)
                     if idx >= 0:
                         self.tabs.setTabText(idx, strip_leading_emoji(tr(self.ui_lang, key)).strip())
+
+        if hasattr(self, "chat_splitter"):
+            desired_ori = Qt.Horizontal if w >= 960 else Qt.Vertical
+            if self.chat_splitter.orientation() != desired_ori:
+                self.chat_splitter.setOrientation(desired_ori)
 
         self._wide_now = self._is_wide_layout()
         for ac in getattr(self, "_adaptive_cols", []):
@@ -1968,7 +2362,6 @@ class OpenOCReaderQtWindow(QMainWindow):
             ("btn_cache", "cache"),
             ("btn_clear_logs", "clear_logs"),
             ("btn_view_logs", "view_logs"),
-            ("btn_ai_easy_read", "easy_read"),
         ]
         ic_px = self._calc_icon_px()
         for attr, key in ic_map:
@@ -1985,9 +2378,7 @@ class OpenOCReaderQtWindow(QMainWindow):
             (self.tab_convert, "tab_convert"),
             (self.tab_translate, "tab_translate"),
             (self.tab_chat, "tab_chat"),
-            (self.tab_ai, "tab_ai"),
             (self.tab_anonymize, "tab_anonymize"),
-            (self.tab_pdf_tools, "tab_pdf_tools"),
         ]
         self.tabs.setIconSize(QSize(ic_px, ic_px))
         for tab_w, key in tab_ic:
@@ -2022,6 +2413,10 @@ class OpenOCReaderQtWindow(QMainWindow):
         self.btn_zoom_pct.setText(f"{self.a11y.zoom_percent}%")
         if hasattr(self, "drop_zone"):
             self.drop_zone.setFixedHeight(max(50, int(self.a11y.ui_font_size * 4.8)))
+        if hasattr(self, "chat_history_edit"):
+            self._rerender_chat_history()
+        if hasattr(self, "detect_output_browser") and self.last_detect_report is not None:
+            self._rerender_detect_report()
         self._relayout_responsive()
         if save_prefs:
             try:
@@ -2076,32 +2471,20 @@ class OpenOCReaderQtWindow(QMainWindow):
         if hasattr(self, "btn_browse_folder"):
             self.btn_browse_folder.setText(tr(lang, "btn_browse_folder"))
         self.conv_fmt_grp_box.setTitle(tr(lang, "format_group"))
-        for fmt_key, rb in self.conv_fmt_radios.items():
-            lbl_txt, _desc = tr(lang, f"fmt_{fmt_key}")
-            rb.setText(lbl_txt)
-        self._on_conv_format_changed(self.conv_format_val)
+        self._refresh_available_tools_for_inputs()
         if self.ai_tier.vlm_enabled and hasattr(self, "trans_fmt_radios"):
             self._on_trans_format_changed(self.trans_format_val)
         self.conv_out_box.setTitle(tr(lang, "output_group"))
         self.btn_save_as.setText(tr(lang, "btn_save_as"))
-        self.btn_convert.setText(tr(lang, "btn_convert"))
         self.btn_open_file.setText(tr(lang, "btn_open_file"))
         self.btn_open_folder.setText(tr(lang, "btn_open_folder"))
-        if self.ai_tier.vlm_enabled and hasattr(self, "ai_actions_box"):
+        if hasattr(self, "ai_hw_chk"):
             self.ai_hw_chk.setText(tr(lang, "chk_handwriting"))
-            self.ai_actions_box.setTitle(tr(lang, "ai_actions_group"))
-            self.btn_ai_transcribe.setText(tr(lang, "btn_transcribe"))
-            self.btn_ai_summarize.setText(tr(lang, "btn_summarize"))
-            self.btn_ai_easy_read.setText(strip_leading_emoji(tr(lang, "btn_easy_read")).strip())
-            self.btn_ai_translate.setText(tr(lang, "btn_translate"))
             self.ai_lbl_question.setText(tr(lang, "lbl_question"))
-            self.btn_ai_ask.setText(tr(lang, "btn_ask"))
         self.footer_lbl.setText(tr(lang, "footer"))
         if not self.input_file_paths and not self.input_file_path:
             self.drop_zone.setText(tr(lang, "drop_prompt"))
             self.conv_status_lbl.setText(tr(lang, "status_ready"))
-            if hasattr(self, "ai_status_lbl"):
-                self.ai_status_lbl.setText(tr(lang, "ai_status_ready"))
         elif len(self.input_file_paths) > 1:
             self.drop_zone.setText(
                 tr(lang, "drop_selected_multi", count=len(self.input_file_paths), name=Path(self.input_file_paths[0]).name)
@@ -2112,7 +2495,16 @@ class OpenOCReaderQtWindow(QMainWindow):
         self._tabs_compact = None
         self._relayout_responsive()
 
-    _SUPPORTED_INPUT_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
+    _SUPPORTED_INPUT_EXTS = ALLOWED_INPUT_EXTENSIONS
+
+    _INPUT_FILE_FILTER = (
+        "Todos los documentos soportados (*.pdf *.xlsx *.xlsm *.xls *.ods *.csv *.tsv "
+        "*.docx *.odt *.pptx *.odp *.rtf *.epub *.doc *.ppt *.txt *.md *.html *.htm *.xml *.json "
+        "*.png *.jpg *.jpeg *.tiff *.tif *.bmp *.webp);;"
+        "Hojas de cálculo (*.xlsx *.xlsm *.xls *.ods *.csv *.tsv);;"
+        "Ofimática y Texto (*.docx *.odt *.pptx *.odp *.rtf *.epub *.doc *.ppt *.txt *.md *.html *.xml *.json);;"
+        "PDF (*.pdf);;Imágenes (*.png *.jpg *.jpeg *.tiff *.tif *.bmp *.webp);;Todos (*.*)"
+    )
 
     @classmethod
     def _expand_input_paths(cls, raw_paths: List[str]) -> List[str]:
@@ -2153,9 +2545,9 @@ class OpenOCReaderQtWindow(QMainWindow):
     def _browse_input(self):
         chosen, _ = QFileDialog.getOpenFileNames(
             self,
-            "Seleccionar uno o varios documentos o imágenes",
+            "Seleccionar uno o varios documentos, hojas de cálculo o imágenes",
             "",
-            "Ficheros soportados (*.pdf *.png *.jpg *.jpeg *.tiff *.tif *.bmp *.webp);;PDF (*.pdf);;Todos (*.*)",
+            self._INPUT_FILE_FILTER,
         )
         if chosen:
             self._set_input_paths(list(chosen))
@@ -2171,7 +2563,7 @@ class OpenOCReaderQtWindow(QMainWindow):
 
     def _paste_from_clipboard(self):
         focused = QApplication.focusWidget()
-        if isinstance(focused, (QLineEdit, QTextEdit)) and focused is not self.input_edit:
+        if isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit)) and focused is not self.input_edit:
             return
         cb = QApplication.clipboard()
         mime = cb.mimeData()
@@ -2209,7 +2601,7 @@ class OpenOCReaderQtWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Sin ficheros compatibles",
-                "No se encontraron documentos ni imágenes compatibles (PDF, PNG, JPG, TIFF, BMP, WEBP) en la selección.",
+                "No se encontraron documentos, hojas de cálculo ni imágenes compatibles en la selección.",
             )
             return
 
@@ -2247,11 +2639,10 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         self._update_default_conv_output()
         self._update_default_trans_output()
+        self._refresh_available_tools_for_inputs()
         self.conv_status_lbl.setText(status_conv)
         if hasattr(self, "trans_status_lbl"):
             self.trans_status_lbl.setText(status_trans)
-        if hasattr(self, "ai_status_lbl"):
-            self.ai_status_lbl.setText(status_ai)
 
     def _get_input_paths(self) -> List[str]:
         txt = self.input_edit.text().strip()
@@ -2279,11 +2670,202 @@ class OpenOCReaderQtWindow(QMainWindow):
     def _get_compression_code(self, label: str) -> str:
         return next((c for lbl, c in COMPRESSION_LABELS if lbl == label), "high")
 
-    # ---------------- CONVERSIÓN ----------------
+    # ---------------- CONVERSIÓN Y HERRAMIENTAS UNIFICADAS ----------------
+    def _detect_input_categories(self) -> tuple[set[str], List[str]]:
+        paths = self._get_input_paths()
+        cats = {classify_file_category(p) for p in paths}
+        return cats, paths
+
+    def _refresh_available_tools_for_inputs(self):
+        if not hasattr(self, "tool_action_combo"):
+            return
+        cats, paths = self._detect_input_categories()
+        prev_action = self.tool_action_combo.currentData() or self._current_tool_action
+
+        if not paths:
+            badge_txt = "📂 Sin archivo seleccionado"
+        elif len(paths) == 1:
+            p = Path(paths[0])
+            cat = next(iter(cats))
+            cat_labels = {
+                "pdf": "📄 PDF",
+                "image": "🖼️ Imagen",
+                "spreadsheet": "📊 Hoja de cálculo",
+                "office_doc": "📝 Documento ofimático",
+                "text": "📃 Texto / Marcado",
+            }
+            badge_txt = f"{cat_labels.get(cat, '📄 Archivo')} ({p.suffix.lower()})"
+        elif len(cats) == 1:
+            cat = next(iter(cats))
+            cat_names = {
+                "pdf": "📄 Lote de PDFs",
+                "image": "🖼️ Lote de imágenes",
+                "spreadsheet": "📊 Lote de hojas de cálculo",
+                "office_doc": "📝 Lote ofimático",
+                "text": "📃 Lote de textos",
+            }
+            badge_txt = f"{cat_names.get(cat, '📁 Lote')} ({len(paths)} archivos)"
+        else:
+            badge_txt = f"📑 Lote mixto ({len(paths)} archivos)"
+        self.tools_detected_badge.setText(badge_txt)
+
+        has_pdf = "pdf" in cats
+        only_spreadsheet = cats == {"spreadsheet"}
+        only_office_or_text = bool(cats) and cats.issubset({"spreadsheet", "office_doc", "text"})
+        has_visual = (not cats) or bool(cats & {"pdf", "image"})
+
+        actions: List[tuple[str, str]] = []
+        if only_spreadsheet:
+            actions.append(("convert", "📊 Convertir hoja de cálculo a otro formato (Excel, ODS, CSV, PDF, Word, JSON...)"))
+        elif only_office_or_text:
+            actions.append(("convert", "📝 Convertir documento ofimático a otro formato (PDF, PDF/A, Word, ODT, Excel, EPUB...)"))
+        else:
+            actions.append(("convert", "🔄 Digitalizar y Convertir a otro formato (PDF, Word, Excel, ODT, TXT...)"))
+
+        if has_pdf and not self.pdf_tools_disabled:
+            suffix_lote = " (solo PDFs del lote)" if len(cats) > 1 else ""
+            actions.extend(
+                [
+                    ("pdf_optimize", f"🗜️ Herramienta PDF: Comprimir, Escala de Grises y PDF/A-2b{suffix_lote}"),
+                    ("pdf_unlock", f"🔓 Herramienta PDF: Desbloquear (quitar contraseña o restricciones){suffix_lote}"),
+                    ("pdf_signatures", f"✍️ Herramienta PDF: Borrar firmas digitales y sellos{suffix_lote}"),
+                    ("pdf_watermarks", f"🧽 Herramienta PDF: Limpiar marcas de agua (vectoriales / escaneos){suffix_lote}"),
+                ]
+            )
+
+        if has_visual:
+            actions.append(("ai_transcribe", "✍️ Visión / OCR: Extraer texto o leer letra manuscrita (Qwen3-VL)"))
+        else:
+            actions.append(("ai_transcribe", "📋 Extraer texto y tablas en vista previa"))
+
+        if self.ai_tier.vlm_enabled:
+            actions.extend(
+                [
+                    ("ai_summarize", "📝 IA Local: Generar resumen ejecutivo"),
+                    ("ai_easy_read", "♿ IA Local: Adaptar a Lectura Fácil (Norma UNE 153101 EX)"),
+                    ("ai_translate", "🌐 IA Local: Traducir contenido rápido (en pantalla)"),
+                    ("ai_ask", "💬 IA Local: Pregunta rápida con citas literales"),
+                ]
+            )
+
+        if cats == {"image"}:
+            actions.append(("ai_detect", "🕵️ Detector de IA (Imagen): Metadatos C2PA/EXIF + Forense + Visión IA"))
+        else:
+            actions.append(("ai_detect", "🕵️ Detector de IA: Estimar % IA y señalar partes sospechosas"))
+
+        self.tool_action_combo.blockSignals(True)
+        self.tool_action_combo.clear()
+        for key, label in actions:
+            self.tool_action_combo.addItem(label, key)
+        restore_idx = self.tool_action_combo.findData(prev_action)
+        self.tool_action_combo.setCurrentIndex(restore_idx if restore_idx >= 0 else 0)
+        self.tool_action_combo.blockSignals(False)
+
+        self._populate_conv_formats(cats)
+        self._on_tool_action_changed()
+
+    def _populate_conv_formats(self, cats: set[str]):
+        if not hasattr(self, "conv_fmt_combo"):
+            return
+        prev_fmt = self.conv_format_val
+        only_spreadsheet = cats == {"spreadsheet"}
+        if only_spreadsheet:
+            order = ["xlsx", "ods", "csv", "pdf", "pdfa", "docx", "odt", "json", "txt", "epub"]
+        else:
+            order = [fk for _lbl, fk, _desc in FORMAT_OPTIONS]
+
+        self.conv_fmt_combo.blockSignals(True)
+        self.conv_fmt_combo.clear()
+        for fk in order:
+            lbl_txt, _desc = tr(self.ui_lang, f"fmt_{fk}")
+            self.conv_fmt_combo.addItem(lbl_txt, fk)
+        default_fk = "pdf" if only_spreadsheet else "pdf"
+        idx = self.conv_fmt_combo.findData(prev_fmt)
+        if idx < 0:
+            idx = self.conv_fmt_combo.findData(default_fk)
+        self.conv_fmt_combo.setCurrentIndex(max(0, idx))
+        self.conv_fmt_combo.blockSignals(False)
+        self._on_conv_combo_changed()
+
+    def _on_conv_combo_changed(self, _idx: int = 0):
+        fmt_key = self.conv_fmt_combo.currentData() or "pdf"
+        self._on_conv_format_changed(fmt_key)
+
+    def _on_tool_action_changed(self, _idx: int = 0):
+        action = self.tool_action_combo.currentData() or "convert"
+        self._current_tool_action = action
+        cats, _paths = self._detect_input_categories()
+        has_visual = (not cats) or bool(cats & {"pdf", "image"})
+        has_pdf = (not cats) or ("pdf" in cats)
+
+        if action == "convert":
+            self.tool_options_stack.setCurrentIndex(self._tool_stack_pages["convert"])
+            self.conv_ocr_opts_box.setVisible(has_visual)
+            self.conv_force_ocr_chk.setVisible(has_pdf)
+            is_pdf_out = self.conv_format_val in ("pdf", "pdfa")
+            self.conv_grayscale_chk.setVisible(has_visual and is_pdf_out)
+            self.conv_comp_row.setVisible(has_visual and is_pdf_out)
+            self.post_file_wrap.setVisible(True)
+            self.btn_tool_run.setText("🚀  Convertir y Guardar")
+        elif action.startswith("pdf_"):
+            self.tool_options_stack.setCurrentIndex(self._tool_stack_pages[action])
+            self.post_file_wrap.setVisible(True)
+            btn_labels = {
+                "pdf_optimize": "🗜️  Optimizar PDF seleccionado",
+                "pdf_unlock": "🔓  Desbloquear PDF seleccionado",
+                "pdf_signatures": "✍️  Borrar firmas del PDF",
+                "pdf_watermarks": "🧽  Limpiar marcas de agua",
+            }
+            self.btn_tool_run.setText(btn_labels.get(action, "🚀 Ejecutar"))
+        elif action == "ai_detect":
+            self.tool_options_stack.setCurrentIndex(self._tool_stack_pages["ai_detect"])
+            self.post_file_wrap.setVisible(False)
+            self._refresh_onnx_detector_ui()
+            self.btn_tool_run.setText("🕵️  Analizar generación por IA")
+        else:
+            self.tool_options_stack.setCurrentIndex(self._tool_stack_pages["ai_vision"])
+            self.ai_visual_opts_w.setVisible(has_visual)
+            self.ai_hw_chk.setVisible(has_visual and self.ai_tier.vlm_enabled)
+            self.ai_force_ocr_chk.setVisible(has_pdf)
+            self.ai_trans_row.setVisible(action == "ai_translate")
+            self.ai_ask_row.setVisible(action == "ai_ask")
+            self.post_file_wrap.setVisible(False)
+            btn_labels = {
+                "ai_transcribe": "✍️  Extraer / Transcribir contenido",
+                "ai_summarize": "📝  Generar Resumen Ejecutivo",
+                "ai_easy_read": "♿  Adaptar a Lectura Fácil (UNE 153101 EX)",
+                "ai_translate": "🌐  Traducir contenido en pantalla",
+                "ai_ask": "💬  Preguntar al documento",
+            }
+            self.btn_tool_run.setText(btn_labels.get(action, "🚀 Ejecutar"))
+
+    def _run_unified_tool(self):
+        action = self._current_tool_action or (self.tool_action_combo.currentData() or "convert")
+        if action == "convert":
+            self._start_conversion()
+        elif action == "pdf_unlock":
+            self._run_pdf_tool("unlock")
+        elif action == "pdf_signatures":
+            self._run_pdf_tool("signatures")
+        elif action == "pdf_watermarks":
+            self._run_pdf_tool("watermarks")
+        elif action == "pdf_optimize":
+            self._run_pdf_tool("optimize")
+        elif action == "ai_detect":
+            self._run_ai_detection()
+        elif action.startswith("ai_"):
+            self._run_ai_action(action.removeprefix("ai_"))
+
     def _on_conv_format_changed(self, fmt_key: str):
         self.conv_format_val = fmt_key
         _lbl, desc_txt = tr(self.ui_lang, f"fmt_{fmt_key}")
         self.conv_fmt_desc_lbl.setText(f"ℹ️ {desc_txt}")
+        if hasattr(self, "conv_ocr_opts_box") and self._current_tool_action == "convert":
+            cats, _paths = self._detect_input_categories()
+            has_visual = (not cats) or bool(cats & {"pdf", "image"})
+            is_pdf_out = fmt_key in ("pdf", "pdfa")
+            self.conv_grayscale_chk.setVisible(has_visual and is_pdf_out)
+            self.conv_comp_row.setVisible(has_visual and is_pdf_out)
         self._update_default_conv_output()
 
     def _update_default_conv_output(self):
@@ -2295,7 +2877,8 @@ class OpenOCReaderQtWindow(QMainWindow):
         if fmt == "pdfa":
             self.conv_out_edit.setText(str(in_p.parent / f"{in_p.stem}_pdfa.pdf"))
         else:
-            self.conv_out_edit.setText(str(in_p.parent / f"{in_p.stem}_ocr.{fmt}"))
+            tag = "conv" if classify_file_category(in_p.suffix) in ("spreadsheet", "office_doc", "text") else "ocr"
+            self.conv_out_edit.setText(str(in_p.parent / f"{in_p.stem}_{tag}.{fmt}"))
 
     def _browse_conv_output(self):
         fmt = self.conv_format_val
@@ -2321,7 +2904,7 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         out_dir_override = Path(single_out) if (len(in_paths) > 1 and single_out and Path(single_out).is_dir()) else None
 
-        self.btn_convert.setEnabled(False)
+        self.btn_tool_run.setEnabled(False)
         self.btn_open_file.setEnabled(False)
         self.btn_open_folder.setEnabled(False)
         self.conv_progress.setRange(0, 0)
@@ -2332,6 +2915,8 @@ class OpenOCReaderQtWindow(QMainWindow):
         )
 
         def work(cb):
+            from .converter import DocumentConverter
+
             t0 = time.perf_counter()
             conv = DocumentConverter()
             results = []
@@ -2489,6 +3074,8 @@ class OpenOCReaderQtWindow(QMainWindow):
         )
 
         def work(cb):
+            from .converter import DocumentConverter
+
             conv = DocumentConverter()
             results = []
             for idx, p in enumerate(in_paths, start=1):
@@ -2552,57 +3139,204 @@ class OpenOCReaderQtWindow(QMainWindow):
             self.chat_engine = MultiDocumentChat()
         return self.chat_engine
 
-    def _chat_append_message(self, sender_role: str, sender: str, text: str, refs=None):
-        p = self.palette
-        color = p["accent"] if sender_role == "user" else p["ok"]
-        self.chat_history_edit.append(f'<b style="color:{color}">{self._html_esc(sender)}:</b>')
-        self.chat_history_edit.append(f'<div style="margin-bottom:4px;">{self._html_esc(text).replace(chr(10), "<br/>")}</div>')
-        if refs:
-            self.chat_history_edit.append(
-                f'<b style="color:{p["warn"]}">📚 Referencias consultadas (extracto literal original):</b>'
+    def _chat_handle_dropped_paths(self, raw_paths: List[str]):
+        expanded = self._expand_input_paths(raw_paths)
+        if not expanded:
+            QMessageBox.warning(
+                self,
+                "Sin ficheros compatibles",
+                "No se encontraron documentos, hojas de cálculo ni imágenes compatibles en el arrastre.",
             )
-            for r in refs:
-                lit_preview = (getattr(r, "literal_text", "") or r.excerpt or "").strip().replace("\n", " ")
-                if len(lit_preview) > 260:
-                    lit_preview = lit_preview[:257] + "..."
-                self.chat_history_edit.append(
-                    f'<span style="color:{p["muted"]};font-family:monospace;">'
-                    f'&nbsp;&nbsp;• [{self._html_esc(r.doc_id)} / {self._html_esc(r.ref_id)}] '
-                    f'{self._html_esc(r.file_name)} — {self._html_esc(r.section_path)}</span>'
+            return
+        self._chat_index_paths(expanded)
+
+    def _chat_select_all(self, checked: bool):
+        if not hasattr(self, "chat_docs_list"):
+            return
+        self.chat_docs_list.blockSignals(True)
+        for i in range(self.chat_docs_list.count()):
+            item = self.chat_docs_list.item(i)
+            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            path_str = item.data(Qt.UserRole)
+            if path_str:
+                if checked:
+                    self.chat_selected_paths.add(path_str)
+                else:
+                    self.chat_selected_paths.discard(path_str)
+        self.chat_docs_list.blockSignals(False)
+        self._update_chat_scope_label()
+
+    def _on_chat_doc_check_changed(self, item: QListWidgetItem):
+        path_str = item.data(Qt.UserRole)
+        if not path_str:
+            return
+        if item.checkState() == Qt.Checked:
+            self.chat_selected_paths.add(path_str)
+        else:
+            self.chat_selected_paths.discard(path_str)
+        self._update_chat_scope_label()
+
+    def _get_active_chat_paths(self) -> List[str]:
+        return [p for p in self.chat_doc_paths if p in self.chat_selected_paths]
+
+    def _update_chat_scope_label(self):
+        if not hasattr(self, "chat_scope_lbl"):
+            return
+        total = len(self.chat_doc_paths)
+        active = self._get_active_chat_paths()
+        if hasattr(self, "chat_count_lbl"):
+            nodes_txt = f" | {self.chat_engine.total_nodes} nodos" if self.chat_engine else ""
+            self.chat_count_lbl.setText(f"{len(active)}/{total} activos{nodes_txt}")
+        if total == 0:
+            self.chat_scope_lbl.setText("🎯 Arrastra documentos a la izquierda")
+            return
+        if not active:
+            self.chat_scope_lbl.setText("⚠️ Marca al menos un documento")
+            return
+        doc_ids = self.chat_engine.get_document_id_map() if self.chat_engine else {}
+        if len(active) == 1:
+            p = active[0]
+            did = doc_ids.get(p, "DOC-1")
+            self.chat_scope_lbl.setText(f"🎯 Solo [{did}] {Path(p).name}")
+        elif len(active) == total:
+            self.chat_scope_lbl.setText(f"🎯 Todos marcados ({total} docs)")
+        else:
+            tags = ", ".join(doc_ids.get(p, "DOC") for p in active[:3])
+            extra = "..." if len(active) > 3 else ""
+            self.chat_scope_lbl.setText(f"🎯 {len(active)}/{total} docs ({tags}{extra})")
+
+    def _chat_fill_and_send(self, prompt_text: str):
+        if not hasattr(self, "chat_question_edit"):
+            return
+        self.chat_question_edit.setPlainText(prompt_text)
+        self._chat_send()
+
+    def _chat_append_message(self, sender_role: str, sender: str, text: str, refs=None, scope_tag: str = ""):
+        self._chat_ui_messages.append(
+            {
+                "role": sender_role,
+                "sender": sender,
+                "text": text,
+                "refs": list(refs) if refs else [],
+                "scope": scope_tag,
+                "time": datetime.now().strftime("%H:%M"),
+            }
+        )
+        self._rerender_chat_history()
+
+    def _rerender_chat_history(self):
+        if not hasattr(self, "chat_history_edit"):
+            return
+        p = self.palette
+        is_dark = p.get("is_dark") == "1"
+        user_bg = "rgba(37, 99, 235, 0.14)" if not is_dark else "rgba(59, 130, 246, 0.22)"
+        ai_bg = p.get("tab_bg", "#f8fafc")
+        border_col = p.get("muted", "#94a3b8")
+
+        if not self._chat_ui_messages:
+            welcome_html = f"""
+            <div style="padding:18px;text-align:center;color:{p['muted']};">
+              <div style="font-size:1.15em;font-weight:bold;color:{p['accent']};margin-bottom:6px;">
+                💬 Chat Documental 100% Local con Citas Verificables
+              </div>
+              <div>
+                1. Arrastra o añade PDFs, hojas de cálculo (.xlsx, .ods, .csv), Word, PowerPoint o imágenes en el panel izquierdo.<br/>
+                2. <b>Marca con el check (☑)</b> solo los documentos sobre los que quieres preguntar.<br/>
+                3. También puedes mencionar <code>[DOC-1]</code> en tu pregunta para centrar la respuesta en ese archivo.
+              </div>
+            </div>
+            """
+            self.chat_history_edit.setHtml(welcome_html)
+            return
+
+        blocks: List[str] = []
+        for msg in self._chat_ui_messages:
+            role = msg["role"]
+            sender = _html.escape(msg["sender"])
+            ts = _html.escape(msg.get("time", ""))
+            scope = _html.escape(msg.get("scope", ""))
+            if role == "user":
+                scope_html = (
+                    f' <span style="color:{p["muted"]};font-size:0.88em;">• {scope}</span>' if scope else ""
                 )
-                if lit_preview:
-                    self.chat_history_edit.append(
-                        f'<span style="color:{p["muted"]};font-style:italic;">'
-                        f'&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;«{self._html_esc(lit_preview)}»</span>'
+                body_html = _html.escape(msg["text"]).replace("\n", "<br/>")
+                blocks.append(
+                    f'<div style="background:{user_bg};border:1px solid {p["accent"]};border-radius:8px;'
+                    f'padding:8px 10px;margin:6px 0 6px 28px;">'
+                    f'<div style="font-weight:bold;color:{p["accent"]};margin-bottom:3px;">'
+                    f'👤 {sender} <span style="font-weight:normal;color:{p["muted"]};font-size:0.85em;">({ts})</span>{scope_html}</div>'
+                    f'<div>{body_html}</div></div>'
+                )
+            else:
+                body_html = _markdown_to_html(msg["text"], p)
+                refs_html = ""
+                refs = msg.get("refs") or []
+                if refs:
+                    ref_items: List[str] = []
+                    for r in refs:
+                        lit_preview = (getattr(r, "literal_text", "") or r.excerpt or "").strip().replace("\n", " ")
+                        if len(lit_preview) > 220:
+                            lit_preview = lit_preview[:217] + "..."
+                        ref_items.append(
+                            f'<div style="margin:3px 0;font-size:0.9em;">'
+                            f'<span style="color:{p["accent"]};font-weight:bold;">[{_html.escape(r.doc_id)} / {_html.escape(r.ref_id)}]</span> '
+                            f'<span style="color:{p["fg"]};">{_html.escape(r.file_name)} — {_html.escape(r.section_path)}</span><br/>'
+                            f'<span style="color:{p["muted"]};font-style:italic;">«{_html.escape(lit_preview)}»</span></div>'
+                        )
+                    refs_html = (
+                        f'<div style="margin-top:8px;padding-top:6px;border-top:1px dashed {border_col};">'
+                        f'<div style="font-weight:bold;color:{p["warn"]};font-size:0.92em;">📚 Referencias consultadas:</div>'
+                        f'{"".join(ref_items)}</div>'
                     )
-        self.chat_history_edit.append("")
+                blocks.append(
+                    f'<div style="background:{ai_bg};border:1px solid {border_col};border-radius:8px;'
+                    f'padding:9px 11px;margin:6px 14px 8px 0;">'
+                    f'<div style="font-weight:bold;color:{p["ok"]};margin-bottom:4px;">'
+                    f'🤖 {sender} <span style="font-weight:normal;color:{p["muted"]};font-size:0.85em;">({ts})</span></div>'
+                    f'<div>{body_html}</div>{refs_html}</div>'
+                )
+
+        self.chat_history_edit.setHtml("".join(blocks))
+        sb = self.chat_history_edit.verticalScrollBar()
+        sb.setValue(sb.maximum())
 
     @staticmethod
     def _html_esc(s: str) -> str:
         return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     def _refresh_chat_docs_ui(self):
+        self.chat_docs_list.blockSignals(True)
         self.chat_docs_list.clear()
         self.chat_doc_paths = []
         if self.chat_engine is None:
-            self.chat_count_lbl.setText("")
+            self.chat_selected_paths.clear()
+            self.chat_docs_list.blockSignals(False)
+            self._update_chat_scope_label()
             return
         doc_ids = self.chat_engine.get_document_id_map()
+        valid_paths = set(self.chat_engine.documents.keys())
+        self.chat_selected_paths.intersection_update(valid_paths)
+        cat_icons = {"pdf": "📄", "spreadsheet": "📊", "office_doc": "📝", "text": "📃", "image": "🖼️"}
         for path_str, (fname, tree) in self.chat_engine.documents.items():
             did = doc_ids[path_str]
+            icon = cat_icons.get(classify_file_category(fname), "📄")
             emb_tag = "BGE-M3+BM25" if tree.has_embeddings else "BM25+AST"
-            self.chat_docs_list.addItem(f"[{did}] 📄 {fname}  ({len(tree.nodos)} nodos AST | {emb_tag})")
+            item = QListWidgetItem(f"[{did}] {icon} {fname}  ({len(tree.nodos)} nodos | {emb_tag})")
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setData(Qt.UserRole, path_str)
+            is_checked = path_str in self.chat_selected_paths
+            item.setCheckState(Qt.Checked if is_checked else Qt.Unchecked)
+            self.chat_docs_list.addItem(item)
             self.chat_doc_paths.append(path_str)
-        self.chat_count_lbl.setText(
-            f"📚 {len(self.chat_doc_paths)}/{self.ai_tier.max_chat_docs} doc(s) | {self.chat_engine.total_nodes} nodos AST"
-        )
+        self.chat_docs_list.blockSignals(False)
+        self._update_chat_scope_label()
 
     def _chat_add_files(self):
         chosen, _ = QFileDialog.getOpenFileNames(
             self,
-            "Seleccionar documentos para chatear",
+            "Seleccionar documentos, hojas de cálculo o imágenes para chatear",
             "",
-            "Documentos y capturas (*.pdf *.png *.jpg *.jpeg *.tiff *.tif *.bmp *.webp);;PDF (*.pdf);;Todos (*.*)",
+            self._INPUT_FILE_FILTER,
         )
         if chosen:
             self._chat_index_paths(list(chosen))
@@ -2616,7 +3350,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         if chosen:
             expanded = self._expand_input_paths([chosen])
             if not expanded:
-                QMessageBox.warning(self, "Sin ficheros compatibles", "No se encontraron PDFs ni imágenes en la carpeta.")
+                QMessageBox.warning(self, "Sin ficheros compatibles", "No se encontraron documentos compatibles en la carpeta.")
                 return
             self._chat_index_paths(expanded)
 
@@ -2635,21 +3369,24 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         def work(cb):
             eng = self._ensure_chat_engine()
-            added, errs = [], []
+            added, added_paths, errs = [], [], []
             for idx, p in enumerate(paths, start=1):
                 try:
                     fname, n_nodes = eng.add_document(p, progress_cb=lambda m, i=idx: cb(f"[{i}/{len(paths)}] {m}"))
                     added.append(f"{fname} ({n_nodes} nodos)")
+                    added_paths.append(str(Path(p).resolve()))
                 except Exception as exc:
                     errs.append(f"{Path(p).name}: {exc}")
-            return added, errs
+            return added, added_paths, errs
 
         def ok(res):
-            added, errs = res
+            added, added_paths, errs = res
             self.chat_progress.setRange(0, 100)
             self.chat_progress.setValue(100)
             self.btn_chat_add.setEnabled(True)
             self.btn_chat_send.setEnabled(True)
+            for ap in added_paths:
+                self.chat_selected_paths.add(ap)
             self._refresh_chat_docs_ui()
             if added:
                 self.chat_status_lbl.setText(f"✓ Listos: {', '.join(added)}")
@@ -2745,29 +3482,41 @@ class OpenOCReaderQtWindow(QMainWindow):
                 return
         if self.chat_engine is not None:
             self.chat_engine.clear()
+        self.chat_selected_paths.clear()
+        self._chat_ui_messages.clear()
         self._refresh_chat_docs_ui()
-        self.chat_history_edit.clear()
+        self._rerender_chat_history()
         self.chat_status_lbl.setText("Sesión de chat reiniciada.")
 
     def _chat_send(self):
-        q = self.chat_question_edit.text().strip()
+        q = self.chat_question_edit.toPlainText().strip()
         if not q:
             return
         eng = self._ensure_chat_engine()
         if not eng.documents:
-            QMessageBox.warning(self, "Sin documentos", "Añade al menos un documento arriba antes de preguntar.")
+            QMessageBox.warning(self, "Sin documentos", "Arrastra o añade al menos un documento en la lista izquierda antes de preguntar.")
+            return
+        active_paths = self._get_active_chat_paths()
+        if not active_paths:
+            QMessageBox.warning(
+                self,
+                "Ningún documento marcado",
+                "Marca la casilla (☑) de al menos un documento en la lista izquierda para consultarlo.",
+            )
             return
         if not self._ensure_models_ready():
             return
+        doc_ids = eng.get_document_id_map()
+        scope_tag = ", ".join(doc_ids.get(p, "DOC") for p in active_paths)
         self.chat_question_edit.clear()
-        self._chat_append_message("user", "Tú", q)
+        self._chat_append_message("user", "Tú", q, scope_tag=scope_tag)
         self.btn_chat_send.setEnabled(False)
         self.btn_chat_add.setEnabled(False)
         self.chat_progress.setRange(0, 0)
         resp_lang = get_llm_language_name(self.ui_lang)
 
         def work(cb):
-            return eng.ask(q, response_lang=resp_lang, progress_cb=cb)
+            return eng.ask(q, response_lang=resp_lang, progress_cb=cb, selected_paths=active_paths)
 
         def ok(res):
             ans, refs = res
@@ -2827,7 +3576,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Error al exportar", str(e))
 
-    # ---------------- IA LOCAL Y LECTURA FÁCIL ----------------
+    # ---------------- IA LOCAL Y LECTURA FÁCIL (INTEGRADO EN CONVERSIÓN Y HERRAMIENTAS) ----------------
     def _run_ai_action(self, action: str):
         in_paths = self._get_input_paths()
         if not in_paths:
@@ -2837,15 +3586,14 @@ class OpenOCReaderQtWindow(QMainWindow):
         if action == "ask" and not question:
             QMessageBox.warning(self, "Pregunta vacía", "Escribe la pregunta que deseas hacer sobre el documento.")
             return
-        use_hw = self.ai_hw_chk.isChecked()
+        use_hw = self.ai_hw_chk.isChecked() and self.ai_hw_chk.isVisible()
         needs_llm = (action != "transcribe") or use_hw
         if needs_llm and not self._ensure_models_ready():
             return
 
-        for b in self.ai_buttons:
-            b.setEnabled(False)
-        self.ai_progress.setRange(0, 0)
-        self.ai_status_lbl.setText(
+        self.btn_tool_run.setEnabled(False)
+        self.conv_progress.setRange(0, 0)
+        self.conv_status_lbl.setText(
             "Preparando análisis con IA local..."
             if len(in_paths) == 1
             else f"Preparando análisis por lotes con IA local ({len(in_paths)} documentos)..."
@@ -2853,9 +3601,10 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         resp_lang = get_llm_language_name(self.ui_lang)
         tgt_trans = self.ai_trans_lang_combo.currentText().strip() or resp_lang
-        use_focr = self.ai_force_ocr_chk.isChecked()
+        use_focr = self.ai_force_ocr_chk.isChecked() and self.ai_force_ocr_chk.isVisible()
 
         def work(cb):
+            from .document_loader import DocumentLoader
             from .ai import DocumentQA, DocumentTranslator, LlamaRuntimeManager
             from .ai.doc_cache import DocumentIndexCache
             from .ai.doc_tree import ArbolNodosDocumento
@@ -2952,32 +3701,30 @@ class OpenOCReaderQtWindow(QMainWindow):
 
         def ok(payload):
             result_text, turn_records_batch = payload
-            self.ai_progress.setRange(0, 100)
-            self.ai_progress.setValue(100)
-            for b in self.ai_buttons:
-                b.setEnabled(True)
+            self.conv_progress.setRange(0, 100)
+            self.conv_progress.setValue(100)
+            self.btn_tool_run.setEnabled(True)
             if turn_records_batch:
                 self.last_ai_turn_record = turn_records_batch[-1]
                 self.ai_turn_records.extend(turn_records_batch)
             self.ai_output_edit.setPlainText(result_text)
-            self.ai_status_lbl.setText(
-                "✓ Proceso de IA completado con éxito."
+            self.conv_status_lbl.setText(
+                "✓ Proceso completado con éxito."
                 if len(in_paths) == 1
-                else f"✓ Lote de {len(in_paths)} documentos procesado con IA con éxito."
+                else f"✓ Lote de {len(in_paths)} documentos procesado con éxito."
             )
             if self.a11y.voice_guidance:
                 self._speak_text(result_text)
 
         def err(msg: str):
-            self.ai_progress.setRange(0, 100)
-            self.ai_progress.setValue(0)
-            for b in self.ai_buttons:
-                b.setEnabled(True)
-            self.ai_status_lbl.setText(f"Error en IA: {msg}")
+            self.conv_progress.setRange(0, 100)
+            self.conv_progress.setValue(0)
+            self.btn_tool_run.setEnabled(True)
+            self.conv_status_lbl.setText(f"Error en IA: {msg}")
             self._announce(f"Error en IA: {msg}")
             QMessageBox.critical(self, "Error de IA", msg)
 
-        self._run_bg(work, ok, err, self.ai_status_lbl.setText)
+        self._run_bg(work, ok, err, self.conv_status_lbl.setText)
 
     def _show_ai_context_menu(self, pos):
         menu = self.ai_output_edit.createStandardContextMenu()
@@ -2994,7 +3741,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         txt = self.ai_output_edit.toPlainText().strip()
         if txt:
             QApplication.clipboard().setText(txt)
-            self.ai_status_lbl.setText("✓ Resultado copiado al portapapeles.")
+            self.conv_status_lbl.setText("✓ Resultado copiado al portapapeles.")
 
     def _save_ai_output(self):
         txt = self.ai_output_edit.toPlainText().strip()
@@ -3003,7 +3750,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         chosen, _ = QFileDialog.getSaveFileName(self, "Guardar resultado de IA", "resultado_ia.txt", "Texto (*.txt);;Markdown (*.md)")
         if chosen:
             Path(chosen).write_text(txt, encoding="utf-8")
-            self.ai_status_lbl.setText(f"✓ Guardado en: {chosen}")
+            self.conv_status_lbl.setText(f"✓ Guardado en: {chosen}")
 
     def _export_ai_output_with_refs(self):
         from .ai.multi_doc_chat import ChatTurnRecord
@@ -3029,11 +3776,230 @@ class OpenOCReaderQtWindow(QMainWindow):
                 docs_summary=[f"[DOC-1] {fname}"] if in_val else None,
             )
             if out:
-                self.ai_status_lbl.setText(f"✓ Exportado: {Path(out).name}")
+                self.conv_status_lbl.setText(f"✓ Exportado: {Path(out).name}")
                 if QMessageBox.question(self, "Exportación completada", f"Archivo generado:\n{out}\n\n¿Abrir ahora?") == QMessageBox.Yes:
                     open_path_crossplatform(out)
         except Exception as e:
             QMessageBox.critical(self, "Error al exportar", str(e))
+
+    # ---------------- DETECTOR DE GENERACIÓN POR IA (OPCIÓN D) ----------------
+    def _is_vlm_models_present_fast(self) -> bool:
+        try:
+            from .paths import resolve_asset_dir
+            mdir = resolve_asset_dir("models")
+            return bool(
+                self.ai_tier.vlm_filename
+                and self.ai_tier.mmproj_filename
+                and (mdir / self.ai_tier.vlm_filename).exists()
+                and (mdir / self.ai_tier.mmproj_filename).exists()
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _get_onnx_detector_dir() -> Path:
+        from .paths import resolve_asset_dir
+        return resolve_asset_dir("models") / "ai_detector_onnx"
+
+    def _is_onnx_detector_installed(self) -> bool:
+        try:
+            d = self._get_onnx_detector_dir()
+            if not d.exists():
+                return False
+            return any(d.rglob("*.onnx")) and any(d.rglob("tokenizer.json"))
+        except Exception:
+            return False
+
+    def _refresh_onnx_detector_ui(self):
+        if not hasattr(self, "detect_use_onnx_chk"):
+            return
+        installed = self._is_onnx_detector_installed()
+        self.detect_use_onnx_chk.setEnabled(installed)
+        self.detect_use_onnx_chk.setChecked(installed)
+        if installed:
+            self.detect_onnx_status_lbl.setText("ONNX: ✓ modelo local listo")
+            self.detect_onnx_status_lbl.setProperty("role", "ok")
+        else:
+            self.detect_onnx_status_lbl.setText("ONNX: no instalado (0 MB; opcional)")
+            self.detect_onnx_status_lbl.setProperty("role", "muted")
+        self.detect_onnx_status_lbl.style().unpolish(self.detect_onnx_status_lbl)
+        self.detect_onnx_status_lbl.style().polish(self.detect_onnx_status_lbl)
+
+    def _open_onnx_download_dialog(self):
+        from .ai.ai_detector import DEFAULT_ONNX_REPO
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Configurar Clasificador ONNX Local (Opción D)")
+        dlg.setMinimumWidth(520)
+        dlg.setStyleSheet(self.styleSheet())
+        lay = QVBoxLayout(dlg)
+
+        info = QLabel(
+            "El clasificador ONNX es 100% opcional: de serie Open OCReader ya usa Estilometría + Perplejidad Qwen3-VL (0 MB extra).\n"
+            "Si deseas añadir una segunda opinión neuronal rápida en CPU (~130–280 MB), puedes descargarlo aquí o copiar "
+            "manualmente un par '.onnx' + 'tokenizer.json' en la carpeta local:"
+        )
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        target_dir = self._get_onnx_detector_dir()
+        dir_lbl = QLabel(f"📁 {target_dir}")
+        dir_lbl.setProperty("role", "accent")
+        dir_lbl.setWordWrap(True)
+        lay.addWidget(dir_lbl)
+
+        repo_row = QHBoxLayout()
+        repo_row.addWidget(QLabel("Repositorio HF:"))
+        repo_edit = QLineEdit(DEFAULT_ONNX_REPO)
+        repo_row.addWidget(repo_edit, 1)
+        lay.addLayout(repo_row)
+
+        st_lbl = QLabel("Listo.")
+        st_lbl.setWordWrap(True)
+        lay.addWidget(st_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_dl = QPushButton("⬇️ Descargar desde Hugging Face")
+        btn_open_dir = QPushButton("📂 Abrir carpeta local")
+        btn_close = QPushButton("Cerrar")
+        btn_open_dir.clicked.connect(lambda: (target_dir.mkdir(parents=True, exist_ok=True), open_path_crossplatform(str(target_dir))))
+        btn_close.clicked.connect(dlg.reject)
+        btn_row.addWidget(btn_dl)
+        btn_row.addWidget(btn_open_dir)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+        def start_dl():
+            repo_id = repo_edit.text().strip()
+            if not repo_id:
+                return
+            btn_dl.setEnabled(False)
+            st_lbl.setText(f"Descargando '{repo_id}'...")
+
+            def work(cb):
+                from .ai.ai_detector import OnnxAITextClassifier
+                return str(OnnxAITextClassifier.download_model(repo_id=repo_id, model_dir=target_dir, progress_cb=cb))
+
+            def ok(saved_dir):
+                btn_dl.setEnabled(True)
+                self._refresh_onnx_detector_ui()
+                st_lbl.setText(f"✓ Clasificador ONNX instalado en {saved_dir}")
+                QMessageBox.information(dlg, "ONNX instalado", f"Modelo descargado correctamente en:\n{saved_dir}")
+                dlg.accept()
+
+            def err(msg: str):
+                btn_dl.setEnabled(True)
+                st_lbl.setText(f"Error: {msg}")
+                QMessageBox.critical(dlg, "Error descargando ONNX", msg)
+
+            self._run_bg(work, ok, err, st_lbl.setText)
+
+        btn_dl.clicked.connect(start_dl)
+        dlg.exec()
+        self._refresh_onnx_detector_ui()
+
+    def _rerender_detect_report(self):
+        if not hasattr(self, "detect_output_browser") or self.last_detect_report is None:
+            return
+        from .ai.ai_detector import render_report_html
+
+        fmode = self.detect_filter_combo.currentData() or "all"
+        if len(self.last_detect_reports) > 1:
+            html_parts = [render_report_html(r, palette=self.palette, filter_mode=fmode) for r in self.last_detect_reports]
+            self.detect_output_browser.setHtml("<hr/>".join(html_parts))
+        else:
+            self.detect_output_browser.setHtml(render_report_html(self.last_detect_report, palette=self.palette, filter_mode=fmode))
+
+    def _run_ai_detection(self):
+        in_paths = self._get_input_paths()
+        if not in_paths:
+            QMessageBox.warning(self, "Aviso", "Selecciona primero uno o varios ficheros de entrada arriba.")
+            return
+
+        use_llm = bool(self.detect_use_llm_chk.isChecked() and self.ai_tier.vlm_enabled)
+        if use_llm and not self._ensure_models_ready():
+            return
+        use_onnx = bool(self.detect_use_onnx_chk.isChecked() and self._is_onnx_detector_installed())
+
+        self.btn_tool_run.setEnabled(False)
+        self.conv_progress.setRange(0, 0)
+        self.conv_status_lbl.setText(
+            f"Analizando '{Path(in_paths[0]).name}' en busca de indicios de IA..."
+            if len(in_paths) == 1
+            else f"Analizando lote de {len(in_paths)} ficheros..."
+        )
+
+        def work(cb):
+            from .ai.ai_detector import AIDetector
+
+            detector = AIDetector(onnx_dir=self._get_onnx_detector_dir())
+            reports = []
+            for idx, cur_p in enumerate(in_paths, start=1):
+                doc_cb = (lambda m, i=idx, tot=len(in_paths), fn=Path(cur_p).name: cb(f"[{i}/{tot}] {fn}: {m}")) if len(in_paths) > 1 else cb
+                reports.append(detector.analyze_file(cur_p, use_llm=use_llm, use_onnx=use_onnx, progress_cb=doc_cb))
+            return reports
+
+        def ok(reports):
+            self.conv_progress.setRange(0, 100)
+            self.conv_progress.setValue(100)
+            self.btn_tool_run.setEnabled(True)
+            self.last_detect_reports = reports
+            self.last_detect_report = reports[-1]
+            self._rerender_detect_report()
+            last_r = reports[-1]
+            if len(reports) == 1:
+                msg = f"✓ Análisis completado: {last_r.ai_percentage:.1f}% probable IA / {last_r.human_percentage:.1f}% probable humano ({last_r.elapsed_seconds:.2f}s)."
+            else:
+                avg_ai = sum(r.ai_percentage for r in reports) / len(reports)
+                msg = f"✓ Lote de {len(reports)} ficheros analizado (media: {avg_ai:.1f}% probable IA)."
+            self.conv_status_lbl.setText(msg)
+            self._announce(msg)
+
+        def err(msg: str):
+            self.conv_progress.setRange(0, 100)
+            self.conv_progress.setValue(0)
+            self.btn_tool_run.setEnabled(True)
+            self.conv_status_lbl.setText(f"Error en detector IA: {msg}")
+            QMessageBox.critical(self, "Error en Detector de IA", msg)
+
+        self._run_bg(work, ok, err, self.conv_status_lbl.setText)
+
+    def _copy_detect_summary(self):
+        if self.last_detect_report is None:
+            return
+        r = self.last_detect_report
+        lines = [
+            f"Detector IA — {r.file_name}: {r.ai_percentage:.1f}% probable IA / {r.human_percentage:.1f}% probable humano",
+            f"Fiabilidad: {r.confidence_label}",
+            f"Motores: {', '.join(r.engines_used)}",
+            "",
+        ]
+        for s in r.segments:
+            if s.verdict in ("ai_high", "mixed"):
+                lines.append(f"[Bloque #{s.index} | {s.ai_probability:.0f}% IA | {s.verdict}] {s.text[:220]}...")
+                lines.append("  Motivos: " + "; ".join(s.reasons))
+        QApplication.clipboard().setText("\n".join(lines))
+        self.conv_status_lbl.setText("✓ Resumen de detección copiado al portapapeles.")
+
+    def _export_detect_report(self):
+        if self.last_detect_report is None:
+            QMessageBox.information(self, "Sin informe", "Ejecuta primero el análisis de detección de IA.")
+            return
+        from .ai.ai_detector import export_ai_detection_report
+
+        fmt_code = self.detect_export_combo.currentData() or "html"
+        default_name = f"{Path(self.last_detect_report.file_name).stem}_informe_ia.{fmt_code}"
+        chosen, _ = QFileDialog.getSaveFileName(self, "Exportar informe de detección IA", default_name)
+        if not chosen:
+            return
+        try:
+            out = export_ai_detection_report(self.last_detect_report, chosen, fmt_code)
+            self.conv_status_lbl.setText(f"✓ Informe exportado: {Path(out).name}")
+            if QMessageBox.question(self, "Informe exportado", f"Archivo generado:\n{out}\n\n¿Abrir ahora?") == QMessageBox.Yes:
+                open_path_crossplatform(out)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error al exportar informe", str(exc))
 
     # ---------------- ANONIMIZADOR & HERRAMIENTAS PDF ----------------
     def _run_anonymize_standalone(self):
@@ -3054,6 +4020,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         )
 
         def work(cb):
+            from .document_loader import DocumentLoader
             from .ai.anonymizer import DocumentAnonymizer
             anonymizer = DocumentAnonymizer()
             multi = len(in_paths) > 1
@@ -3110,14 +4077,13 @@ class OpenOCReaderQtWindow(QMainWindow):
             return
         pdf_paths = [p for p in in_paths if Path(p).suffix.lower() == ".pdf"]
         if not pdf_paths:
-            QMessageBox.warning(self, "Solo PDF", "Las herramientas de esta pestaña operan sobre PDF (.pdf).")
+            QMessageBox.warning(self, "Solo PDF", "Las herramientas PDF operan sobre documentos .pdf.")
             return
-        for b in self.pdf_tool_buttons:
-            b.setEnabled(False)
-        self.btn_pdf_open_file.setEnabled(False)
-        self.btn_pdf_open_folder.setEnabled(False)
-        self.pdf_tools_progress.setRange(0, 0)
-        self.pdf_tools_status_lbl.setText(
+        self.btn_tool_run.setEnabled(False)
+        self.btn_open_file.setEnabled(False)
+        self.btn_open_folder.setEnabled(False)
+        self.conv_progress.setRange(0, 0)
+        self.conv_status_lbl.setText(
             "Procesando PDF..." if len(pdf_paths) == 1 else f"Procesando lote de {len(pdf_paths)} PDFs..."
         )
 
@@ -3154,34 +4120,36 @@ class OpenOCReaderQtWindow(QMainWindow):
             return results
 
         def ok(results):
-            self.pdf_tools_progress.setRange(0, 100)
-            self.pdf_tools_progress.setValue(100)
-            for b in self.pdf_tool_buttons:
-                b.setEnabled(True)
+            self.conv_progress.setRange(0, 100)
+            self.conv_progress.setValue(100)
+            self.btn_tool_run.setEnabled(True)
             last_res = results[-1]
+            self.last_generated_file = last_res["output_path"]
             self.last_pdf_tool_file = last_res["output_path"]
-            self.btn_pdf_open_file.setEnabled(True)
-            self.btn_pdf_open_folder.setEnabled(True)
+            self.btn_open_file.setEnabled(True)
+            self.btn_open_folder.setEnabled(True)
             if len(results) == 1:
                 msg = last_res["message"]
             else:
                 msg = f"Lote de {len(results)} PDFs procesado correctamente. Último: {Path(last_res['output_path']).name}"
-            self.pdf_tools_status_lbl.setText(f"✓ {msg}")
+            self.conv_status_lbl.setText(f"✓ {msg}")
             self._announce(msg)
             QMessageBox.information(self, "Operación completada", msg)
 
         def err(msg: str):
-            self.pdf_tools_progress.setRange(0, 100)
-            self.pdf_tools_progress.setValue(0)
-            for b in self.pdf_tool_buttons:
-                b.setEnabled(True)
-            self.pdf_tools_status_lbl.setText(f"Error: {msg}")
+            self.conv_progress.setRange(0, 100)
+            self.conv_progress.setValue(0)
+            self.btn_tool_run.setEnabled(True)
+            self.conv_status_lbl.setText(f"Error: {msg}")
             QMessageBox.critical(self, "Error en Herramienta PDF", msg)
 
         self._run_bg(work, ok, err)
 
     # ---------------- ACCESIBILIDAD, VOZ Y MODALES ----------------
     def _on_tab_changed(self, idx: int):
+        cur = self.tabs.widget(idx) if 0 <= idx < self.tabs.count() else None
+        if hasattr(self, "input_group"):
+            self.input_group.setVisible(cur is not self.tab_chat)
         if self._ui_ready and self.a11y.voice_guidance and 0 <= idx < self.tabs.count():
             self._announce(f"Pestaña {self.tabs.tabText(idx).strip()}")
 
@@ -3214,17 +4182,21 @@ class OpenOCReaderQtWindow(QMainWindow):
             if hasattr(self, "chat_status_lbl"):
                 self._speak_text(self.chat_status_lbl.text())
                 return
-        if cur is self.tab_ai and hasattr(self, "ai_output_edit"):
-            self._speak_text(self.ai_output_edit.toPlainText().strip() or self.ai_status_lbl.text())
+        if cur is self.tab_convert and self._current_tool_action == "ai_detect" and self.last_detect_report is not None:
+            r = self.last_detect_report
+            self._speak_text(
+                f"{r.file_name}. Estimación: {r.ai_percentage:.0f} por ciento probable inteligencia artificial, "
+                f"{r.human_percentage:.0f} por ciento probable humano. {r.confidence_label}."
+            )
+            return
+        if cur is self.tab_convert and self._current_tool_action.startswith("ai_") and hasattr(self, "ai_output_edit"):
+            self._speak_text(self.ai_output_edit.toPlainText().strip() or self.conv_status_lbl.text())
             return
         if cur is self.tab_anonymize:
             self._speak_text(self.anon_output_edit.toPlainText().strip() or self.anon_status_lbl.text())
             return
         if cur is self.tab_translate and hasattr(self, "trans_status_lbl"):
             self._speak_text(self.trans_status_lbl.text())
-            return
-        if self.tab_pdf_tools is not None and cur is self.tab_pdf_tools:
-            self._speak_text(self.pdf_tools_status_lbl.text())
             return
         self._speak_text(self.conv_status_lbl.text())
 
@@ -3248,16 +4220,11 @@ class OpenOCReaderQtWindow(QMainWindow):
     def _trigger_primary_action(self):
         cur = self.tabs.currentWidget()
         if cur is self.tab_convert:
-            self._start_conversion()
+            self._run_unified_tool()
         elif cur is self.tab_translate and hasattr(self, "btn_translate_doc"):
             self._start_document_translation()
         elif cur is self.tab_chat and hasattr(self, "btn_chat_send"):
             self._chat_send()
-        elif cur is self.tab_ai and hasattr(self, "ai_question_edit"):
-            if self.ai_question_edit.text().strip():
-                self._run_ai_action("ask")
-            else:
-                self._run_ai_action("summarize")
         elif cur is self.tab_anonymize:
             self._run_anonymize_standalone()
 
@@ -3273,7 +4240,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._browse_input)
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self._paste_from_clipboard)
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._trigger_primary_action)
-        for i in range(1, 7):
+        for i in range(1, 5):
             QShortcut(QKeySequence(f"Alt+{i}"), self, activated=lambda idx=i - 1: idx < self.tabs.count() and self.tabs.setCurrentIndex(idx))
 
     def _open_accessibility_dialog(self):
@@ -3436,7 +4403,7 @@ class OpenOCReaderQtWindow(QMainWindow):
         chk_large.toggled.connect(lambda: apply_controls())
         ml.addWidget(chk_large)
         sc_lbl = QLabel(
-            "Alt+1..6: Cambiar pestaña  |  Alt+A / F2: Accesibilidad  |  Ctrl++/Ctrl+-/Ctrl+0: Zoom global\n"
+            "Alt+1..4: Cambiar pestaña  |  Alt+A / F2: Accesibilidad  |  Ctrl++/Ctrl+-/Ctrl+0: Zoom global\n"
             "Ctrl+Shift+L: Leer/Detener voz  |  Ctrl+Shift+H: Alto Contraste AAA  |  Ctrl+O: Abrir fichero  |  Ctrl+Enter: Ejecutar"
         )
         sc_lbl.setProperty("role", "muted")
