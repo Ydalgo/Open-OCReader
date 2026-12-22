@@ -5,7 +5,7 @@ rapidocr-onnxruntime==1.4.4
 pillow==13.0.0
 opencv-python==5.1.0.95
 numpy==2.5.5
-pypdf==7.1.1
+pypdf==7.2.0
 pypdfium2==5.15.2
 pikepdf==10.18.2
 pymupdf==2.1
